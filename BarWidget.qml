@@ -11,7 +11,7 @@ BarWidget {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  // Live voice, CLI, Hyprland, and App state
+  // Live voice, CLI, Optimal Computer Use, Hyprland, and App state
   property bool popupOpen: false
   property string voicePhase: "idle" // idle | connecting | live | ended | error
   property string voiceElapsed: "00:00"
@@ -21,6 +21,10 @@ BarWidget {
   property bool voiceAttached: false
   property string voiceError: ""
   property string autonomyMode: String(root.setting("autonomyMode", "auto"))
+  property bool computerUse: false
+  property bool mcpReady: false
+  property string optimalModel: "Orchestrator (Neon)"
+  property string cuStack: "Hyprland MCP · grim · wtype · /browser"
   property string remoteState: "unknown" // running | stopped | unavailable | unknown
   property bool hasAgy: true
   property bool hasGui: true
@@ -46,7 +50,6 @@ BarWidget {
     directory: Qt.resolvedUrl("i18n")
   }
 
-  // Strip markup characters before passing any dynamic text to shared tooltips.
   function plainText(value) {
     return String(value || "").replace(/[<>]/g, "").slice(0, 220)
   }
@@ -65,9 +68,7 @@ BarWidget {
     return null
   }
 
-  function close() {
-    popupOpen = false
-  }
+  function close() { popupOpen = false }
 
   function openPopup() {
     popupOpen = true
@@ -132,9 +133,16 @@ BarWidget {
   function selectMode(mode) {
     const next = (mode === "full" || mode === "plan") ? mode : "auto"
     autonomyMode = next
+    if (next !== "full") computerUse = false
     lastLayer = "VOICE+CLI"
     lastAction = strings.t("event.modeChanged").arg(modeBadgeLabel())
     runDetached(["set-mode", next])
+  }
+
+  function toggleComputerUse() {
+    if (cuProcess.running) return
+    cuProcess.command = ["bash", scriptPath, "set-computer-use", "toggle"]
+    cuProcess.running = true
   }
 
   function openTui() {
@@ -187,6 +195,7 @@ BarWidget {
   }
 
   function modeBadgeLabel() {
+    if (computerUse) return strings.t("cu.badgeShort")
     if (autonomyMode === "full") return strings.t("mode.full.short")
     if (autonomyMode === "plan") return strings.t("mode.plan.short")
     return strings.t("mode.auto.short")
@@ -203,6 +212,12 @@ BarWidget {
     return strings.t("layer.cli.idle")
   }
 
+  function appStatusSummary() {
+    if (guiFocused) return strings.t("layer.app.focused").arg(Commons.I18n.formatNumber(Math.max(1, guiWindows)))
+    if (guiWindows > 0) return strings.t("layer.app.open").arg(Commons.I18n.formatNumber(guiWindows))
+    return strings.t("layer.app.closed")
+  }
+
   function cliRowTooltip() {
     const wsPart = activeWs > 0 ? strings.t("tooltip.wsPart").arg(Commons.I18n.formatNumber(activeWs)) : ""
     return strings.t("tooltip.cliRow").arg(modeBadgeLabel()).arg(wsPart)
@@ -215,15 +230,8 @@ BarWidget {
     return strings.t("tooltip.appRow").arg(deskPart)
   }
 
-  function appStatusSummary() {
-    if (guiFocused) return strings.t("layer.app.focused").arg(Commons.I18n.formatNumber(Math.max(1, guiWindows)))
-    if (guiWindows > 0) return strings.t("layer.app.open").arg(Commons.I18n.formatNumber(guiWindows))
-    return strings.t("layer.app.closed")
-  }
+  Component.onCompleted: pollStatus(true)
 
-  Component.onCompleted: pollStatus(false)
-
-  // Poll only while a session is active/ended or the control deck is open.
   Timer {
     id: statusTimer
     interval: root.pollMs
@@ -257,6 +265,25 @@ BarWidget {
   }
 
   Process {
+    id: cuProcess
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        const res = root.parseLastJson(text)
+        if (res && res.ok) {
+          root.computerUse = !!res.computerUse
+          root.mcpReady = !!res.mcpReady
+          if (res.mode === "full" || res.mode === "auto" || res.mode === "plan") root.autonomyMode = res.mode
+          if (res.optimalModel) root.optimalModel = String(res.optimalModel).slice(0, 40)
+          if (res.cuStack) root.cuStack = String(res.cuStack).slice(0, 64)
+          root.pollStatus(false)
+        }
+      }
+    }
+  }
+
+  Process {
     id: statusProcess
     running: false
     stdout: StdioCollector {
@@ -270,14 +297,14 @@ BarWidget {
         root.guiFocused = !!res.guiFocused
         root.activeWs = Math.max(0, Number(res.activeWs) || 0)
         root.activeWin = String(res.activeWin || "").slice(0, 32)
+        if (res.computerUse !== undefined) root.computerUse = !!res.computerUse
+        if (res.mcpReady !== undefined && res.remote !== "unknown") root.mcpReady = !!res.mcpReady
+        if (res.optimalModel) root.optimalModel = String(res.optimalModel).slice(0, 40)
+        if (res.cuStack) root.cuStack = String(res.cuStack).slice(0, 64)
         if (res.lastLayer !== undefined) root.lastLayer = String(res.lastLayer || "").slice(0, 16)
         if (res.lastAction !== undefined) root.lastAction = String(res.lastAction || "").slice(0, 56)
-        if (res.remote && res.remote !== "unknown") {
-          root.remoteState = String(res.remote).slice(0, 24)
-        }
-        if (res.mode === "full" || res.mode === "auto" || res.mode === "plan") {
-          root.autonomyMode = res.mode
-        }
+        if (res.remote && res.remote !== "unknown") root.remoteState = String(res.remote).slice(0, 24)
+        if (res.mode === "full" || res.mode === "auto" || res.mode === "plan") root.autonomyMode = res.mode
         if (!res.alive) {
           if (root.voicePhase === "live" || root.voicePhase === "ended") {
             root.voicePhase = "idle"
@@ -331,6 +358,7 @@ BarWidget {
     function open(): string { root.openPopup(); return "ok" }
     function toggleVoice(): string { root.toggleVoice(); return "ok" }
     function mute(): string { root.muteVoice(); return "ok" }
+    function toggleComputerUse(): string { root.toggleComputerUse(); return "ok" }
     function focusGui(): string { root.focusGui(); return "ok" }
     function newCli(): string { root.launchNewCli(); return "ok" }
     function toggleRemote(): string { root.toggleRemote(); return "ok" }
@@ -454,10 +482,10 @@ BarWidget {
         }
       }
 
-      // ── Live Layer Activity Monitor ("Who is doing what right now") ───
+      // ── Live 2-Row Activity Monitor (Voice+CLI · App + Hyprland hover) ─
       BorderSurface {
         width: parent.width
-        implicitHeight: monitorCol.implicitHeight + Style.space(18)
+        implicitHeight: monitorCol.implicitHeight + Style.space(16)
         radius: Style.cornerRadius
         color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.05)
         borderSpec: Border.flat(
@@ -468,14 +496,13 @@ BarWidget {
         Column {
           id: monitorCol
           anchors.fill: parent
-          anchors.margins: Style.space(9)
-          spacing: Style.space(6)
+          anchors.margins: Style.space(8)
+          spacing: Style.space(5)
 
-          // Row 1: Voice + CLI (agy) — hover for autonomy & desktop bridge details, click to attach CLI
           Item {
             id: cliRow
             width: parent.width
-            implicitHeight: Math.max(cliTag.implicitHeight, cliVal.implicitHeight) + Style.space(4)
+            implicitHeight: Math.max(cliTag.implicitHeight, cliVal.implicitHeight) + Style.space(2)
 
             Row {
               id: cliTag
@@ -533,11 +560,10 @@ BarWidget {
             }
           }
 
-          // Row 2: Antigravity Desktop App — hover shows Hyprland desktop readiness, click focuses/launches App
           Item {
             id: appRow
             width: parent.width
-            implicitHeight: Math.max(appTag.implicitHeight, appVal.implicitHeight) + Style.space(4)
+            implicitHeight: Math.max(appTag.implicitHeight, appVal.implicitHeight) + Style.space(2)
 
             Row {
               id: appTag
@@ -593,19 +619,6 @@ BarWidget {
             }
           }
 
-          // Last routed action line
-          Text {
-            visible: root.lastAction !== ""
-            textFormat: Text.PlainText
-            width: parent.width
-            elide: Text.ElideRight
-            text: strings.t("layer.lastEvent").arg(root.lastLayer !== "" ? root.lastLayer : "CLI").arg(root.lastAction)
-            color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.52)
-            font.family: root.uiFont
-            font.pixelSize: Style.font.caption
-          }
-
-          // Error line if any
           Text {
             visible: root.voicePhase === "error" && root.voiceError !== ""
             textFormat: Text.PlainText
@@ -619,7 +632,7 @@ BarWidget {
         }
       }
 
-      // ── 1. Voice & CLI Controls ───────────────────────────────────────
+      // ── 1. Voice Controls ─────────────────────────────────────────────
       Row {
         width: parent.width
         spacing: Style.space(6)
@@ -675,73 +688,131 @@ BarWidget {
         }
       }
 
-      // ── 2. Autonomy Mode (for Voice + CLI) ────────────────────────────
-      Column {
+      // ── 2. Optimal Computer Use Mode Card ─────────────────────────────
+      BorderSurface {
+        id: cuCard
+        width: parent.width
+        implicitHeight: cuCol.implicitHeight + Style.space(18)
+        radius: Style.cornerRadius
+        color: root.computerUse
+          ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.12)
+          : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.04)
+        borderSpec: Border.flat(
+          root.computerUse
+            ? Commons.Color.accent
+            : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.16),
+          1
+        )
+
+        Column {
+          id: cuCol
+          anchors.fill: parent
+          anchors.margins: Style.space(9)
+          spacing: Style.space(6)
+
+          Item {
+            width: parent.width
+            implicitHeight: Math.max(cuTitleCol.implicitHeight, cuToggleBtn.implicitHeight)
+
+            Column {
+              id: cuTitleCol
+              anchors.left: parent.left
+              anchors.right: cuToggleBtn.left
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(2)
+
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                elide: Text.ElideRight
+                text: root.computerUse ? strings.t("cu.titleOn") : strings.t("cu.titleOff")
+                color: root.computerUse ? Commons.Color.accent : Commons.Color.popups.text
+                font.family: root.uiFont
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                elide: Text.ElideRight
+                text: root.computerUse
+                  ? strings.t("cu.modelLine").arg(root.optimalModel)
+                  : strings.t("cu.hintOff")
+                color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.72)
+                font.family: root.uiFont
+                font.pixelSize: Style.font.caption
+              }
+            }
+
+            Button {
+              id: cuToggleBtn
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              bordered: true
+              selected: root.computerUse
+              foreground: Commons.Color.popups.text
+              accent: root.computerUse ? Commons.Color.accent : Commons.Color.urgent
+              iconText: "\u{F140B}"
+              text: root.computerUse ? strings.t("cu.btnOn") : strings.t("cu.btnOff")
+              tooltipText: strings.t("cu.tooltip")
+              onClicked: root.toggleComputerUse()
+            }
+          }
+
+          Text {
+            visible: root.computerUse
+            textFormat: Text.PlainText
+            width: parent.width
+            wrapMode: Text.Wrap
+            text: strings.t("cu.stackLine").arg(root.cuStack)
+            color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.78)
+            font.family: root.uiFont
+            font.pixelSize: Style.font.caption
+          }
+        }
+      }
+
+      // ── 3. CLI Autonomy Pills ─────────────────────────────────────────
+      Row {
         width: parent.width
         spacing: Style.space(6)
 
-        Text {
-          textFormat: Text.PlainText
-          text: strings.t("section.autonomy")
-          color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.7)
-          font.family: root.uiFont
-          font.pixelSize: Style.font.caption
-          font.bold: true
+        Button {
+          width: (parent.width - Style.space(12)) / 3
+          bordered: true
+          selected: root.autonomyMode === "auto"
+          foreground: Commons.Color.popups.text
+          accent: Commons.Color.accent
+          iconText: "\u{F0498}"
+          text: strings.t("mode.auto.short")
+          tooltipText: strings.t("mode.auto.tip")
+          onClicked: root.selectMode("auto")
         }
 
-        Row {
-          width: parent.width
-          spacing: Style.space(6)
-
-          Button {
-            width: (parent.width - Style.space(12)) / 3
-            bordered: true
-            selected: root.autonomyMode === "auto"
-            foreground: Commons.Color.popups.text
-            accent: Commons.Color.accent
-            iconText: "\u{F0498}"
-            text: strings.t("mode.auto.short")
-            tooltipText: strings.t("mode.auto.tip")
-            onClicked: root.selectMode("auto")
-          }
-
-          Button {
-            width: (parent.width - Style.space(12)) / 3
-            bordered: true
-            selected: root.autonomyMode === "full"
-            foreground: Commons.Color.popups.text
-            accent: Commons.Color.urgent
-            iconText: "\u{F140B}"
-            text: strings.t("mode.full.short")
-            tooltipText: strings.t("mode.full.tip")
-            onClicked: root.selectMode("full")
-          }
-
-          Button {
-            width: (parent.width - Style.space(12)) / 3
-            bordered: true
-            selected: root.autonomyMode === "plan"
-            foreground: Commons.Color.popups.text
-            accent: Commons.Color.accent
-            iconText: "\u{F018B}"
-            text: strings.t("mode.plan.short")
-            tooltipText: strings.t("mode.plan.tip")
-            onClicked: root.selectMode("plan")
-          }
+        Button {
+          width: (parent.width - Style.space(12)) / 3
+          bordered: true
+          selected: root.autonomyMode === "full"
+          foreground: Commons.Color.popups.text
+          accent: Commons.Color.urgent
+          iconText: "\u{F140B}"
+          text: strings.t("mode.full.short")
+          tooltipText: strings.t("mode.full.tip")
+          onClicked: root.selectMode("full")
         }
 
-        Text {
-          textFormat: Text.PlainText
-          width: parent.width
-          wrapMode: Text.Wrap
-          text: root.autonomyMode === "full"
-            ? strings.t("mode.full.desc")
-            : (root.autonomyMode === "plan" ? strings.t("mode.plan.desc") : strings.t("mode.auto.desc"))
-          color: root.autonomyMode === "full"
-            ? Commons.Color.urgent
-            : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.65)
-          font.family: root.uiFont
-          font.pixelSize: Style.font.caption
+        Button {
+          width: (parent.width - Style.space(12)) / 3
+          bordered: true
+          selected: root.autonomyMode === "plan"
+          foreground: Commons.Color.popups.text
+          accent: Commons.Color.accent
+          iconText: "\u{F018B}"
+          text: strings.t("mode.plan.short")
+          tooltipText: strings.t("mode.plan.tip")
+          onClicked: root.selectMode("plan")
         }
       }
 
@@ -749,7 +820,7 @@ BarWidget {
         foreground: Commons.Color.popups.text
       }
 
-      // ── 3. Jump to App / CLI + Remote Access ──────────────────────────
+      // ── 4. Surfaces & Remote Control ──────────────────────────────────
       Row {
         width: parent.width
         spacing: Style.space(6)
@@ -782,7 +853,6 @@ BarWidget {
         }
       }
 
-      // Clear single-row Remote Control toggle (agy remote-control)
       Item {
         width: parent.width
         implicitHeight: Math.max(remoteLabelCol.implicitHeight, remoteToggleBtn.implicitHeight)
@@ -830,7 +900,6 @@ BarWidget {
         }
       }
 
-      // ── Footer Hint ───────────────────────────────────────────────────
       Text {
         textFormat: Text.PlainText
         width: parent.width

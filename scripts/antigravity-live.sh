@@ -2,13 +2,21 @@
 set -uo pipefail
 
 # Antigravity Live — Omarchy shell controller for Antigravity CLI (Gemini Live),
-# Hyprland desktop/window awareness, Antigravity Desktop App, and Remote Control.
+# Optimal Computer Use (Orchestrator + built-in Hyprland/Wayland MCP),
+# Antigravity Desktop App, and Remote Control.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MCP_SCRIPT="$SCRIPT_DIR/desktop-mcp.py"
+MCP_NAME="antigravity-live-desktop"
+OPTIMAL_MODEL_ID="gemini-pro-orchestrator-neon"
+OPTIMAL_MODEL_LABEL="Orchestrator (Neon)"
 
 SESSION="omarchy-gemini-live"
 STATE_DIR="${XDG_RUNTIME_DIR:-$HOME/.cache}/antigravity-live"
 mkdir -p "$STATE_DIR" 2>/dev/null || true
 chmod 700 "$STATE_DIR" 2>/dev/null || true
 MODE_FILE="$STATE_DIR/mode"
+CU_FILE="$STATE_DIR/computer-use"
 EVENT_FILE="$STATE_DIR/last-event.json"
 
 cmd="${1:-status}"
@@ -57,6 +65,45 @@ current_mode() {
     sanitize_mode "$(cat "$MODE_FILE" 2>/dev/null || true)"
   else
     printf 'auto\n'
+  fi
+}
+
+is_computer_use_on() {
+  [[ -f "$CU_FILE" && "$(cat "$CU_FILE" 2>/dev/null || true)" == "on" ]]
+}
+
+mcp_is_enabled() {
+  if ! command -v agy >/dev/null 2>&1; then
+    return 1
+  fi
+  local out
+  out=$(agy mcp list 2>/dev/null || true)
+  grep -Eq "$MCP_NAME|cua-driver" <<<"$out" && ! grep -Eqi "${MCP_NAME}.*disabled" <<<"$out"
+}
+
+desktop_stack_summary() {
+  local parts=()
+  command -v hyprctl >/dev/null 2>&1 && parts+=("Hyprland MCP")
+  command -v grim >/dev/null 2>&1 && parts+=("grim")
+  command -v wtype >/dev/null 2>&1 && parts+=("wtype")
+  if command -v google-chrome-stable >/dev/null 2>&1 || command -v google-chrome >/dev/null 2>&1 || command -v chromium >/dev/null 2>&1; then
+    parts+=("/browser")
+  fi
+  local joined=""
+  for p in "${parts[@]}"; do
+    joined="${joined:+$joined · }$p"
+  done
+  printf '%s\n' "${joined:-CLI shell}"
+}
+
+hypr_focus_addr() {
+  local addr="$1"
+  if command -v hyprctl >/dev/null 2>&1; then
+    local out
+    out=$(hyprctl eval "hl.dispatch(hl.dsp.focus({ window = \"address:${addr}\" }))" 2>&1 || true)
+    if grep -qi "error:" <<<"$out"; then
+      hyprctl dispatch focuswindow "address:${addr}" >/dev/null 2>&1 || true
+    fi
   fi
 }
 
@@ -187,8 +234,13 @@ wait_for_live() {
 
 build_agy_cmd() {
   local mode="$1"
+  local model_flag=""
+  if is_computer_use_on; then
+    mode="full"
+    model_flag="--model $OPTIMAL_MODEL_ID"
+  fi
   case "$mode" in
-    full) printf 'agy --dangerously-skip-permissions\n' ;;
+    full) printf 'agy --dangerously-skip-permissions %s\n' "$model_flag" ;;
     plan) printf 'agy --mode plan\n' ;;
     *)    printf 'agy --mode auto\n' ;;
   esac
@@ -213,6 +265,7 @@ case "$cmd" in
     require_deps || exit 0
     mode=$(sanitize_mode "${1:-$(current_mode)}")
     workdir=$(resolve_workdir "${2:-}")
+    is_computer_use_on && mode="full"
     printf '%s\n' "$mode" > "$MODE_FILE"
     record_event "VOICE+CLI" "Connecting Gemini Live ($mode)…"
 
@@ -252,7 +305,7 @@ case "$cmd" in
           exit 0
         fi
         pane=$(tmux capture-pane -pt "$SESSION" 2>/dev/null || true)
-        if grep -Fq '? for shortcuts' <<<"$pane" && grep -Eq 'Auto mode|Plan mode|Gemini|auto ·|Accept' <<<"$pane"; then
+        if grep -Fq '? for shortcuts' <<<"$pane" && grep -Eq 'Auto mode|Plan mode|Gemini|auto ·|Accept|Orchestrator' <<<"$pane"; then
           ready=1
           break
         fi
@@ -294,27 +347,72 @@ case "$cmd" in
     wait_for_live 40 "$mode" || true
     ;;
 
+  set-computer-use)
+    want="${1:-toggle}"
+    if [[ "$want" == "toggle" ]]; then
+      if is_computer_use_on; then want="off"; else want="on"; fi
+    fi
+    if [[ "$want" == "on" ]]; then
+      printf 'on\n' > "$CU_FILE"
+      printf 'full\n' > "$MODE_FILE"
+      mcp_ok=false
+      if command -v agy >/dev/null 2>&1 && [[ -x "$MCP_SCRIPT" ]]; then
+        agy mcp add "$MCP_NAME" python3 "$MCP_SCRIPT" >/dev/null 2>&1 || true
+        agy mcp enable "$MCP_NAME" >/dev/null 2>&1 || true
+        mcp_is_enabled && mcp_ok=true
+      fi
+      record_event "COMPUTER-USE" "Optimal Computer Use activated ($OPTIMAL_MODEL_LABEL)"
+      jq -cn \
+        --argjson cu true \
+        --argjson mcp "$mcp_ok" \
+        --arg model "$OPTIMAL_MODEL_LABEL" \
+        --arg stack "$(desktop_stack_summary)" \
+        '{ok:true,computerUse:$cu,mode:"full",mcpReady:$mcp,optimalModel:$model,cuStack:$stack}'
+    else
+      printf 'off\n' > "$CU_FILE"
+      printf 'auto\n' > "$MODE_FILE"
+      if command -v agy >/dev/null 2>&1; then
+        agy mcp disable "$MCP_NAME" >/dev/null 2>&1 || true
+      fi
+      record_event "COMPUTER-USE" "Computer Use disabled (back to Auto)"
+      jq -cn \
+        --argjson cu false \
+        --argjson mcp false \
+        --arg model "$OPTIMAL_MODEL_LABEL" \
+        --arg stack "$(desktop_stack_summary)" \
+        '{ok:true,computerUse:$cu,mode:"auto",mcpReady:$mcp,optimalModel:$model,cuStack:$stack}'
+    fi
+    ;;
+
   status)
     has_agy=false; command -v agy >/dev/null 2>&1 && has_agy=true
     has_gui=false; command -v antigravity >/dev/null 2>&1 && has_gui=true
     has_tmux=false; command -v tmux >/dev/null 2>&1 && has_tmux=true
+    cu_on=false; is_computer_use_on && cu_on=true
+    mcp_ok=false
     hypr=$(hypr_summary)
     ev=$(read_last_event)
     mode=$(current_mode)
+    stack=$(desktop_stack_summary)
     remote="unknown"
     if [[ "${1:-}" == "--full" ]]; then
       remote=$(remote_status_state)
+      mcp_is_enabled && mcp_ok=true
     fi
 
     if ! $has_tmux || ! tmux has-session -t "$SESSION" 2>/dev/null; then
       jq -cn \
         --arg md "$mode" \
         --arg rm "$remote" \
+        --arg om "$OPTIMAL_MODEL_LABEL" \
+        --arg st "$stack" \
         --argjson ha "$has_agy" \
         --argjson hg "$has_gui" \
+        --argjson cu "$cu_on" \
+        --argjson mcp "$mcp_ok" \
         --argjson hy "$hypr" \
         --argjson ev "$ev" \
-        '{alive:false,phase:"idle",elapsed:"",activity:"",cliAction:"",muted:false,attached:false,mode:$md,hasAgy:$ha,hasGui:$hg,guiWindows:$hy.guiWindows,guiFocused:$hy.guiFocused,activeWs:$hy.activeWs,activeWin:$hy.activeWin,remote:$rm,lastLayer:$ev.layer,lastAction:$ev.detail}'
+        '{alive:false,phase:"idle",elapsed:"",activity:"",cliAction:"",muted:false,attached:false,mode:$md,computerUse:$cu,mcpReady:$mcp,optimalModel:$om,cuStack:$st,hasAgy:$ha,hasGui:$hg,guiWindows:$hy.guiWindows,guiFocused:$hy.guiFocused,activeWs:$hy.activeWs,activeWin:$hy.activeWin,remote:$rm,lastLayer:$ev.layer,lastAction:$ev.detail}'
       exit 0
     fi
 
@@ -331,39 +429,54 @@ case "$cmd" in
         --arg ca "$cli_action" \
         --arg md "$mode" \
         --arg rm "$remote" \
+        --arg om "$OPTIMAL_MODEL_LABEL" \
+        --arg st "$stack" \
         --argjson mu "$muted" \
         --argjson at "$attached" \
         --argjson ha "$has_agy" \
         --argjson hg "$has_gui" \
+        --argjson cu "$cu_on" \
+        --argjson mcp "$mcp_ok" \
         --argjson hy "$hypr" \
         --argjson ev "$ev" \
-        '{alive:true,phase:"live",elapsed:$el,activity:$ac,cliAction:$ca,muted:$mu,attached:$at,mode:$md,hasAgy:$ha,hasGui:$hg,guiWindows:$hy.guiWindows,guiFocused:$hy.guiFocused,activeWs:$hy.activeWs,activeWin:$hy.activeWin,remote:$rm,lastLayer:$ev.layer,lastAction:$ev.detail}'
+        '{alive:true,phase:"live",elapsed:$el,activity:$ac,cliAction:$ca,muted:$mu,attached:$at,mode:$md,computerUse:$cu,mcpReady:$mcp,optimalModel:$om,cuStack:$st,hasAgy:$ha,hasGui:$hg,guiWindows:$hy.guiWindows,guiFocused:$hy.guiFocused,activeWs:$hy.activeWs,activeWin:$hy.activeWin,remote:$rm,lastLayer:$ev.layer,lastAction:$ev.detail}'
     elif tail -n 10 <<<"$pane" | grep -qi "Connecting"; then
       jq -cn \
         --arg md "$mode" \
         --arg rm "$remote" \
+        --arg om "$OPTIMAL_MODEL_LABEL" \
+        --arg st "$stack" \
         --argjson at "$attached" \
         --argjson ha "$has_agy" \
         --argjson hg "$has_gui" \
+        --argjson cu "$cu_on" \
+        --argjson mcp "$mcp_ok" \
         --argjson hy "$hypr" \
         --argjson ev "$ev" \
-        '{alive:true,phase:"connecting",elapsed:"00:00",activity:"connecting",cliAction:"Connecting…",muted:false,attached:$at,mode:$md,hasAgy:$ha,hasGui:$hg,guiWindows:$hy.guiWindows,guiFocused:$hy.guiFocused,activeWs:$hy.activeWs,activeWin:$hy.activeWin,remote:$rm,lastLayer:$ev.layer,lastAction:$ev.detail}'
+        '{alive:true,phase:"connecting",elapsed:"00:00",activity:"connecting",cliAction:"Connecting…",muted:false,attached:$at,mode:$md,computerUse:$cu,mcpReady:$mcp,optimalModel:$om,cuStack:$st,hasAgy:$ha,hasGui:$hg,guiWindows:$hy.guiWindows,guiFocused:$hy.guiFocused,activeWs:$hy.activeWs,activeWin:$hy.activeWin,remote:$rm,lastLayer:$ev.layer,lastAction:$ev.detail}'
     else
       jq -cn \
         --arg md "$mode" \
         --arg rm "$remote" \
+        --arg om "$OPTIMAL_MODEL_LABEL" \
+        --arg st "$stack" \
         --argjson at "$attached" \
         --argjson ha "$has_agy" \
         --argjson hg "$has_gui" \
+        --argjson cu "$cu_on" \
+        --argjson mcp "$mcp_ok" \
         --argjson hy "$hypr" \
         --argjson ev "$ev" \
-        '{alive:true,phase:"ended",elapsed:"",activity:"ended",cliAction:"Session paused",muted:false,attached:$at,mode:$md,hasAgy:$ha,hasGui:$hg,guiWindows:$hy.guiWindows,guiFocused:$hy.guiFocused,activeWs:$hy.activeWs,activeWin:$hy.activeWin,remote:$rm,lastLayer:$ev.layer,lastAction:$ev.detail}'
+        '{alive:true,phase:"ended",elapsed:"",activity:"ended",cliAction:"Session paused",muted:false,attached:$at,mode:$md,computerUse:$cu,mcpReady:$mcp,optimalModel:$om,cuStack:$st,hasAgy:$ha,hasGui:$hg,guiWindows:$hy.guiWindows,guiFocused:$hy.guiFocused,activeWs:$hy.activeWs,activeWin:$hy.activeWin,remote:$rm,lastLayer:$ev.layer,lastAction:$ev.detail}'
     fi
     ;;
 
   set-mode)
     mode=$(sanitize_mode "${1:-auto}")
     printf '%s\n' "$mode" > "$MODE_FILE"
+    if [[ "$mode" != "full" ]]; then
+      printf 'off\n' > "$CU_FILE"
+    fi
     record_event "VOICE+CLI" "Autonomy set to $mode"
     jq -cn --arg md "$mode" '{ok:true,mode:$md}'
     ;;
@@ -432,7 +545,7 @@ case "$cmd" in
       addr=$(hyprctl clients -j 2>/dev/null | jq -r '.[] | select((((.class // "") | ascii_downcase) == "antigravity") or (((.initialClass // "") | ascii_downcase) == "antigravity")) | .address' | head -n 1)
       if [[ -n "$addr" && "$addr" != "null" ]]; then
         record_event "APP" "Focused Antigravity Desktop App"
-        hyprctl dispatch focuswindow "address:$addr" >/dev/null 2>&1 || true
+        hypr_focus_addr "$addr"
         exit 0
       fi
     fi

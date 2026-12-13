@@ -35,6 +35,10 @@ Most desktop voice plugins bolt local Whisper + Piper pipelines onto a prompt wr
 
 ## Features
 
+- **1-Click Optimal Computer Use** — Toggle **Optimal Computer Use** in the popup to automatically wire the highest-performance Antigravity desktop-control stack:
+  - **Optimal Model (`Orchestrator (Neon)`):** Pairs Gemini 4 Neon (planner) with Gemini 4 Hydrogen (fast executor) via `--model gemini-pro-orchestrator-neon` for fast, accurate multi-step computer use.
+  - **Built-In Hyprland & Wayland MCP Server (`scripts/desktop-mcp.py`):** Zero-dependency Python 3 stdio MCP server automatically registered via `agy mcp add` when enabled (shared across Antigravity CLI, App, and IDE), exposing 9 instant tools: `desktop_active_state`, `desktop_list_windows`, `desktop_switch_workspace`, `desktop_focus_window`, `desktop_move_window`, `desktop_launch_app`, `desktop_screenshot` (`grim`), `desktop_type_text` (`wtype`), and `desktop_clipboard` (`wl-copy`/`wl-paste`).
+  - **Native Browser Automation (`/browser`):** Works cleanly alongside Antigravity's built-in Chrome DevTools `/browser` subagent (and optional AT-SPI2 MCP drivers like `trycua/cua` `cua-driver` or `agent-sh/computer-use-linux`).
 - **Live Activity Monitor** — Always know which surface is acting right now (with hover tooltips for Hyprland desktop readiness and workspace details):
   - **VOICE + CLI (`agy`)** — Real-time voice & CLI status (`listening`, `Running command…`, `Editing file…`, `Thinking…`); click to attach the live terminal.
   - **APP (`Antigravity`)** — Open Antigravity Desktop App window count and focus state; hover for Hyprland desktop readiness, click to focus or launch.
