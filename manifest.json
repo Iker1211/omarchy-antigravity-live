@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.iker1211.antigravity-live",
+  "name": "Antigravity Live",
+  "version": "1.0.0",
+  "author": "Iker (@Iker1211)",
+  "license": "MIT",
+  "description": "Real-time Gemini Live voice and unified control deck for Google Antigravity CLI, Desktop App, Remote Control, and Hyprland computer use in the Omarchy bar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "activation": "on-demand",
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Antigravity Live",
+    "description": "Talk to Google Antigravity live from the bar and control CLI, Desktop App, Remote Control, and autonomy modes in one click.",
+    "category": "AI",
+    "aliases": [
+      "antigravity-live",
+      "agy-voice",
+      "gemini-live"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "autonomyMode": "auto",
+      "workspaceDir": "",
+      "pollIntervalMs": 1500
+    },
+    "schema": [
+      {
+        "key": "autonomyMode",
+        "type": "enum",
+        "label": "Default autonomy mode",
+        "options": [
+          "auto",
+          "full",
+          "plan"
+        ],
+        "defaultValue": "auto",
+        "description": "auto = standard confirmations, full = full computer-use freedom (--dangerously-skip-permissions), plan = read-only planning."
+      },
+      {
+        "key": "workspaceDir",
+        "type": "path",
+        "label": "Default workspace directory",
+        "defaultValue": "",
+        "description": "Optional starting folder for CLI and Desktop App sessions (defaults to ~/Work or $HOME)."
+      },
+      {
+        "key": "pollIntervalMs",
+        "type": "integer",
+        "label": "Live status poll interval (ms)",
+        "min": 500,
+        "max": 5000,
+        "step": 250,
+        "defaultValue": 1500,
+        "description": "How often the widget refreshes live voice elapsed time and surface indicators while active or open."
+      }
+    ]
+  }
+}
