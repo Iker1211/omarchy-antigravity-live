@@ -35,10 +35,9 @@ Most desktop voice plugins bolt local Whisper + Piper pipelines onto a prompt wr
 
 ## Features
 
-- **Live 3-Layer Activity Monitor** — Always know exactly which layer is acting right now:
-  - **VOICE + CLI (`agy`)** — Shows real-time voice & CLI status (`listening`, `Running command…`, `Editing file…`, `Thinking…`).
-  - **DESKTOP (`Hyprland`)** — Shows active workspace and focused window (`WS 3 · antigravity-live`).
-  - **APP (`Antigravity`)** — Shows open Antigravity Desktop App window count and focus state.
+- **Live Activity Monitor** — Always know which surface is acting right now (with hover tooltips for Hyprland desktop readiness and workspace details):
+  - **VOICE + CLI (`agy`)** — Real-time voice & CLI status (`listening`, `Running command…`, `Editing file…`, `Thinking…`); click to attach the live terminal.
+  - **APP (`Antigravity`)** — Open Antigravity Desktop App window count and focus state; hover for Hyprland desktop readiness, click to focus or launch.
 - **One-Click Real-Time Voice from the Bar** — Right-click the bar icon to start or hang up a live Gemini voice session immediately. While live, the bar shows a compact elapsed timer (`02:14`) and mute indicator.
 - **Three Explicit Autonomy Modes** — Switch how much freedom your voice agent gets before starting a call:
   - **Auto** (`--mode auto`, default) — Balanced mode that follows your normal Antigravity approval rules.

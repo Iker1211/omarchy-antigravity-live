@@ -203,12 +203,16 @@ BarWidget {
     return strings.t("layer.cli.idle")
   }
 
-  function desktopStatusSummary() {
-    if (activeWs > 0 && activeWin !== "") {
-      return strings.t("layer.desktop.wsWin").arg(Commons.I18n.formatNumber(activeWs)).arg(activeWin)
-    }
-    if (activeWs > 0) return strings.t("layer.desktop.ws").arg(Commons.I18n.formatNumber(activeWs))
-    return strings.t("layer.desktop.ready")
+  function cliRowTooltip() {
+    const wsPart = activeWs > 0 ? strings.t("tooltip.wsPart").arg(Commons.I18n.formatNumber(activeWs)) : ""
+    return strings.t("tooltip.cliRow").arg(modeBadgeLabel()).arg(wsPart)
+  }
+
+  function appRowTooltip() {
+    const deskPart = activeWs > 0
+      ? strings.t("tooltip.hyprWs").arg(Commons.I18n.formatNumber(activeWs))
+      : strings.t("tooltip.hyprReady")
+    return strings.t("tooltip.appRow").arg(deskPart)
   }
 
   function appStatusSummary() {
@@ -467,10 +471,11 @@ BarWidget {
           anchors.margins: Style.space(9)
           spacing: Style.space(6)
 
-          // Layer 1: Voice + CLI (agy)
+          // Row 1: Voice + CLI (agy) — hover for autonomy & desktop bridge details, click to attach CLI
           Item {
+            id: cliRow
             width: parent.width
-            implicitHeight: Math.max(cliTag.implicitHeight, cliVal.implicitHeight)
+            implicitHeight: Math.max(cliTag.implicitHeight, cliVal.implicitHeight) + Style.space(4)
 
             Row {
               id: cliTag
@@ -512,57 +517,27 @@ BarWidget {
               font.family: root.uiFont
               font.pixelSize: Style.font.caption
             }
-          }
 
-          // Layer 2: Desktop (Hyprland)
-          Item {
-            width: parent.width
-            implicitHeight: Math.max(deskTag.implicitHeight, deskVal.implicitHeight)
-
-            Row {
-              id: deskTag
-              anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.space(6)
-
-              Rectangle {
-                width: Style.space(6)
-                height: Style.space(6)
-                radius: width / 2
-                anchors.verticalCenter: parent.verticalCenter
-                color: root.activeWs > 0 ? Commons.Color.accent : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.35)
-              }
-
-              Text {
-                textFormat: Text.PlainText
-                text: strings.t("layer.desktop.label")
-                color: Commons.Color.popups.text
-                font.family: root.uiFont
-                font.pixelSize: Style.font.caption
-                font.bold: true
-              }
+            MouseArea {
+              id: cliRowMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.openTui()
             }
 
-            Text {
-              id: deskVal
-              textFormat: Text.PlainText
-              anchors.right: parent.right
-              anchors.left: deskTag.right
-              anchors.leftMargin: Style.space(8)
-              anchors.verticalCenter: parent.verticalCenter
-              horizontalAlignment: Text.AlignRight
-              elide: Text.ElideRight
-              text: root.desktopStatusSummary()
-              color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.78)
-              font.family: root.uiFont
-              font.pixelSize: Style.font.caption
+            PanelToolTip {
+              delay: 250
+              visible: cliRowMouse.containsMouse
+              text: root.cliRowTooltip()
             }
           }
 
-          // Layer 3: Antigravity Desktop App
+          // Row 2: Antigravity Desktop App — hover shows Hyprland desktop readiness, click focuses/launches App
           Item {
+            id: appRow
             width: parent.width
-            implicitHeight: Math.max(appTag.implicitHeight, appVal.implicitHeight)
+            implicitHeight: Math.max(appTag.implicitHeight, appVal.implicitHeight) + Style.space(4)
 
             Row {
               id: appTag
@@ -601,6 +576,20 @@ BarWidget {
               color: root.guiWindows > 0 ? Commons.Color.accent : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.65)
               font.family: root.uiFont
               font.pixelSize: Style.font.caption
+            }
+
+            MouseArea {
+              id: appRowMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.focusGui()
+            }
+
+            PanelToolTip {
+              delay: 250
+              visible: appRowMouse.containsMouse
+              text: root.appRowTooltip()
             }
           }
 
