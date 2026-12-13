@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.iker1211.antigravity-live",
   "name": "Antigravity Live",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Iker (@Iker1211)",
   "license": "MIT",
   "description": "Real-time Gemini Live voice and unified control deck for Google Antigravity CLI, Desktop App, Remote Control, and Hyprland computer use in the Omarchy bar.",

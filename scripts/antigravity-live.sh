@@ -2,13 +2,14 @@
 set -uo pipefail
 
 # Antigravity Live — Omarchy shell controller for Antigravity CLI (Gemini Live),
-# Antigravity Desktop App / GUI, Remote Control, and Hyprland desktop state.
+# Hyprland desktop/window awareness, Antigravity Desktop App, and Remote Control.
 
 SESSION="omarchy-gemini-live"
 STATE_DIR="${XDG_RUNTIME_DIR:-$HOME/.cache}/antigravity-live"
 mkdir -p "$STATE_DIR" 2>/dev/null || true
 chmod 700 "$STATE_DIR" 2>/dev/null || true
 MODE_FILE="$STATE_DIR/mode"
+EVENT_FILE="$STATE_DIR/last-event.json"
 
 cmd="${1:-status}"
 shift || true
@@ -16,6 +17,21 @@ shift || true
 emit_err() {
   local msg="${1:-Could not start Antigravity Live voice mode}"
   jq -cn --arg e "$msg" '{ok:false,error:$e}'
+}
+
+record_event() {
+  local layer="$1"
+  local detail="$2"
+  jq -cn --arg l "$layer" --arg d "$detail" --argjson ts "$(date +%s)" \
+    '{layer:$l,detail:$d,ts:$ts}' > "$EVENT_FILE" 2>/dev/null || true
+}
+
+read_last_event() {
+  if [[ -f "$EVENT_FILE" ]]; then
+    cat "$EVENT_FILE" 2>/dev/null || echo '{"layer":"","detail":"","ts":0}'
+  else
+    echo '{"layer":"","detail":"","ts":0}'
+  fi
 }
 
 resolve_workdir() {
@@ -66,12 +82,54 @@ parse_live_fields() {
   return 0
 }
 
-gui_window_count() {
-  if ! command -v hyprctl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
-    printf '0\n'
+parse_cli_action() {
+  local pane="$1"
+  local fallback="${2:-idle}"
+  local action_line=""
+  action_line=$(tail -n 20 <<<"$pane" | grep -E '● (Running|Reading|Editing|Writing|Searching|Creating|Deleting|Validating|Checking|Thinking|Web|Fetching)' | tail -n 1 || true)
+  if [[ -n "$action_line" ]]; then
+    case "$action_line" in
+      *"● Running"*)    printf 'Running command…\n'; return 0 ;;
+      *"● Editing"*)    printf 'Editing file…\n'; return 0 ;;
+      *"● Writing"*)    printf 'Writing file…\n'; return 0 ;;
+      *"● Reading"*)    printf 'Reading file…\n'; return 0 ;;
+      *"● Searching"*)  printf 'Searching…\n'; return 0 ;;
+      *"● Creating"*)   printf 'Creating file…\n'; return 0 ;;
+      *"● Deleting"*)   printf 'Removing file…\n'; return 0 ;;
+      *"● Checking"*|*"● Validating"*) printf 'Validating…\n'; return 0 ;;
+      *"● Web"*|*"● Fetching"*) printf 'Searching web…\n'; return 0 ;;
+      *"● Thinking"*)   printf 'Thinking…\n'; return 0 ;;
+    esac
+  fi
+  if tail -n 14 <<<"$pane" | grep -qE '[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⡿⣟⣯⣷⣾⣽⣻⢿]'; then
+    printf 'Thinking…\n'
     return 0
   fi
-  hyprctl clients -j 2>/dev/null | jq '[.[] | select(((.class // "") | ascii_downcase | contains("antigravity")) or ((.initialClass // "") | ascii_downcase | contains("antigravity")))] | length' 2>/dev/null || printf '0\n'
+  printf '%s\n' "$fallback"
+}
+
+hypr_summary() {
+  if ! command -v hyprctl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+    echo '{"guiWindows":0,"guiFocused":false,"activeWs":0,"activeWin":""}'
+    return 0
+  fi
+  local clients active
+  clients=$(hyprctl clients -j 2>/dev/null || echo '[]')
+  active=$(hyprctl activewindow -j 2>/dev/null || echo '{}')
+  jq -cn --argjson cl "$clients" --argjson aw "$active" '
+    def is_ag_app:
+      (((.class // "") | ascii_downcase) as $c |
+       ((.initialClass // "") | ascii_downcase) as $ic |
+       (($c == "antigravity" or $ic == "antigravity") or (($c | contains("antigravity")) and ($c | startswith("org.omarchy.") | not))));
+    ($cl | map(select(is_ag_app)) | length) as $gc |
+    ($aw | is_ag_app) as $gf |
+    {
+      guiWindows: $gc,
+      guiFocused: $gf,
+      activeWs: ($aw.workspace.id // 0),
+      activeWin: (($aw.class // $aw.title // "") | sub("^org\\.omarchy\\."; "") | .[:28])
+    }
+  ' 2>/dev/null || echo '{"guiWindows":0,"guiFocused":false,"activeWs":0,"activeWin":""}'
 }
 
 remote_status_state() {
@@ -100,6 +158,7 @@ wait_for_live() {
     pane=$(tmux capture-pane -pt "$SESSION" 2>/dev/null || true)
     if fields=$(parse_live_fields "$pane"); then
       IFS=$'\t' read -r elapsed activity muted <<<"$fields"
+      record_event "VOICE+CLI" "Live voice started ($mode)"
       jq -cn \
         --arg el "$elapsed" \
         --arg ac "$activity" \
@@ -155,12 +214,14 @@ case "$cmd" in
     mode=$(sanitize_mode "${1:-$(current_mode)}")
     workdir=$(resolve_workdir "${2:-}")
     printf '%s\n' "$mode" > "$MODE_FILE"
+    record_event "VOICE+CLI" "Connecting Gemini Live ($mode)…"
 
     need_new=1
     if tmux has-session -t "$SESSION" 2>/dev/null; then
       pane=$(tmux capture-pane -pt "$SESSION" 2>/dev/null || true)
       if fields=$(parse_live_fields "$pane"); then
         IFS=$'\t' read -r elapsed activity muted <<<"$fields"
+        record_event "VOICE+CLI" "Reconnected live session"
         jq -cn \
           --arg el "$elapsed" \
           --arg ac "$activity" \
@@ -237,7 +298,8 @@ case "$cmd" in
     has_agy=false; command -v agy >/dev/null 2>&1 && has_agy=true
     has_gui=false; command -v antigravity >/dev/null 2>&1 && has_gui=true
     has_tmux=false; command -v tmux >/dev/null 2>&1 && has_tmux=true
-    gui_count=$(gui_window_count)
+    hypr=$(hypr_summary)
+    ev=$(read_last_event)
     mode=$(current_mode)
     remote="unknown"
     if [[ "${1:-}" == "--full" ]]; then
@@ -250,8 +312,9 @@ case "$cmd" in
         --arg rm "$remote" \
         --argjson ha "$has_agy" \
         --argjson hg "$has_gui" \
-        --argjson gc "${gui_count:-0}" \
-        '{alive:false,phase:"idle",elapsed:"",activity:"",muted:false,attached:false,mode:$md,hasAgy:$ha,hasGui:$hg,guiWindows:$gc,remote:$rm}'
+        --argjson hy "$hypr" \
+        --argjson ev "$ev" \
+        '{alive:false,phase:"idle",elapsed:"",activity:"",cliAction:"",muted:false,attached:false,mode:$md,hasAgy:$ha,hasGui:$hg,guiWindows:$hy.guiWindows,guiFocused:$hy.guiFocused,activeWs:$hy.activeWs,activeWin:$hy.activeWin,remote:$rm,lastLayer:$ev.layer,lastAction:$ev.detail}'
       exit 0
     fi
 
@@ -261,17 +324,20 @@ case "$cmd" in
 
     if fields=$(parse_live_fields "$pane"); then
       IFS=$'\t' read -r elapsed activity muted <<<"$fields"
+      cli_action=$(parse_cli_action "$pane" "$activity")
       jq -cn \
         --arg el "$elapsed" \
         --arg ac "$activity" \
+        --arg ca "$cli_action" \
         --arg md "$mode" \
         --arg rm "$remote" \
         --argjson mu "$muted" \
         --argjson at "$attached" \
         --argjson ha "$has_agy" \
         --argjson hg "$has_gui" \
-        --argjson gc "${gui_count:-0}" \
-        '{alive:true,phase:"live",elapsed:$el,activity:$ac,muted:$mu,attached:$at,mode:$md,hasAgy:$ha,hasGui:$hg,guiWindows:$gc,remote:$rm}'
+        --argjson hy "$hypr" \
+        --argjson ev "$ev" \
+        '{alive:true,phase:"live",elapsed:$el,activity:$ac,cliAction:$ca,muted:$mu,attached:$at,mode:$md,hasAgy:$ha,hasGui:$hg,guiWindows:$hy.guiWindows,guiFocused:$hy.guiFocused,activeWs:$hy.activeWs,activeWin:$hy.activeWin,remote:$rm,lastLayer:$ev.layer,lastAction:$ev.detail}'
     elif tail -n 10 <<<"$pane" | grep -qi "Connecting"; then
       jq -cn \
         --arg md "$mode" \
@@ -279,8 +345,9 @@ case "$cmd" in
         --argjson at "$attached" \
         --argjson ha "$has_agy" \
         --argjson hg "$has_gui" \
-        --argjson gc "${gui_count:-0}" \
-        '{alive:true,phase:"connecting",elapsed:"00:00",activity:"connecting",muted:false,attached:$at,mode:$md,hasAgy:$ha,hasGui:$hg,guiWindows:$gc,remote:$rm}'
+        --argjson hy "$hypr" \
+        --argjson ev "$ev" \
+        '{alive:true,phase:"connecting",elapsed:"00:00",activity:"connecting",cliAction:"Connecting…",muted:false,attached:$at,mode:$md,hasAgy:$ha,hasGui:$hg,guiWindows:$hy.guiWindows,guiFocused:$hy.guiFocused,activeWs:$hy.activeWs,activeWin:$hy.activeWin,remote:$rm,lastLayer:$ev.layer,lastAction:$ev.detail}'
     else
       jq -cn \
         --arg md "$mode" \
@@ -288,20 +355,23 @@ case "$cmd" in
         --argjson at "$attached" \
         --argjson ha "$has_agy" \
         --argjson hg "$has_gui" \
-        --argjson gc "${gui_count:-0}" \
-        '{alive:true,phase:"ended",elapsed:"",activity:"ended",muted:false,attached:$at,mode:$md,hasAgy:$ha,hasGui:$hg,guiWindows:$gc,remote:$rm}'
+        --argjson hy "$hypr" \
+        --argjson ev "$ev" \
+        '{alive:true,phase:"ended",elapsed:"",activity:"ended",cliAction:"Session paused",muted:false,attached:$at,mode:$md,hasAgy:$ha,hasGui:$hg,guiWindows:$hy.guiWindows,guiFocused:$hy.guiFocused,activeWs:$hy.activeWs,activeWin:$hy.activeWin,remote:$rm,lastLayer:$ev.layer,lastAction:$ev.detail}'
     fi
     ;;
 
   set-mode)
     mode=$(sanitize_mode "${1:-auto}")
     printf '%s\n' "$mode" > "$MODE_FILE"
+    record_event "VOICE+CLI" "Autonomy set to $mode"
     jq -cn --arg md "$mode" '{ok:true,mode:$md}'
     ;;
 
   mute)
     if command -v tmux >/dev/null 2>&1 && tmux has-session -t "$SESSION" 2>/dev/null; then
       tmux send-keys -t "$SESSION" F6 >/dev/null 2>&1 || true
+      record_event "VOICE+CLI" "Toggled microphone mute"
     fi
     ;;
 
@@ -312,6 +382,7 @@ case "$cmd" in
       if [[ -z "$(tmux list-clients -t "$SESSION" 2>/dev/null || true)" ]]; then
         tmux kill-session -t "$SESSION" 2>/dev/null || true
       fi
+      record_event "VOICE+CLI" "Ended live voice call"
     fi
     ;;
 
@@ -325,6 +396,7 @@ case "$cmd" in
 
   open-tui)
     workdir=$(resolve_workdir "${1:-}")
+    record_event "DESKTOP" "Attached floating CLI terminal"
     if command -v tmux >/dev/null 2>&1 && tmux has-session -t "$SESSION" 2>/dev/null; then
       if command -v omarchy-launch-tui >/dev/null 2>&1; then
         exec omarchy-launch-tui --app-id="org.omarchy.antigravity-live" --title="Antigravity Live" tmux attach-session -t "$SESSION"
@@ -346,6 +418,7 @@ case "$cmd" in
     mode=$(sanitize_mode "${1:-$(current_mode)}")
     workdir=$(resolve_workdir "${2:-}")
     launch_cmd=$(build_agy_cmd "$mode")
+    record_event "VOICE+CLI" "Opened fresh CLI session"
     if command -v omarchy-launch-tui >/dev/null 2>&1; then
       cd "$workdir" && exec omarchy-launch-tui --app-id="org.omarchy.antigravity-cli" --title="Antigravity CLI" bash -lc "$launch_cmd"
     else
@@ -356,12 +429,14 @@ case "$cmd" in
   focus-gui)
     workdir=$(resolve_workdir "${1:-}")
     if command -v hyprctl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
-      addr=$(hyprctl clients -j 2>/dev/null | jq -r '.[] | select(((.class // "") | ascii_downcase | contains("antigravity")) or ((.initialClass // "") | ascii_downcase | contains("antigravity"))) | .address' | head -n 1)
+      addr=$(hyprctl clients -j 2>/dev/null | jq -r '.[] | select((((.class // "") | ascii_downcase) == "antigravity") or (((.initialClass // "") | ascii_downcase) == "antigravity")) | .address' | head -n 1)
       if [[ -n "$addr" && "$addr" != "null" ]]; then
+        record_event "APP" "Focused Antigravity Desktop App"
         hyprctl dispatch focuswindow "address:$addr" >/dev/null 2>&1 || true
         exit 0
       fi
     fi
+    record_event "APP" "Launched Antigravity Desktop App"
     if command -v antigravity >/dev/null 2>&1; then
       nohup antigravity "$workdir" >/dev/null 2>&1 &
     elif command -v gtk-launch >/dev/null 2>&1; then
@@ -371,6 +446,7 @@ case "$cmd" in
 
   launch-gui)
     workdir=$(resolve_workdir "${1:-}")
+    record_event "APP" "Opened new Antigravity App window"
     if command -v antigravity >/dev/null 2>&1; then
       nohup antigravity --new-window "$workdir" >/dev/null 2>&1 &
     elif command -v gtk-launch >/dev/null 2>&1; then
@@ -386,10 +462,12 @@ case "$cmd" in
     state=$(remote_status_state)
     if [[ "$state" == "running" ]]; then
       agy remote-control stop >/dev/null 2>&1 || true
+      record_event "REMOTE" "Disabled web/mobile remote control"
       jq -cn '{ok:true,remote:"stopped"}'
     else
       agy remote-control start >/dev/null 2>&1 || true
       new_state=$(remote_status_state)
+      record_event "REMOTE" "Enabled web/mobile remote control"
       jq -cn --arg rm "$new_state" '{ok:true,remote:$rm}'
     fi
     ;;

@@ -11,11 +11,12 @@ BarWidget {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  // Live voice & surface state (never collide with Item built-in properties)
+  // Live voice, CLI, Hyprland, and App state
   property bool popupOpen: false
   property string voicePhase: "idle" // idle | connecting | live | ended | error
   property string voiceElapsed: "00:00"
   property string voiceActivity: ""
+  property string cliAction: ""
   property bool voiceMuted: false
   property bool voiceAttached: false
   property string voiceError: ""
@@ -24,6 +25,11 @@ BarWidget {
   property bool hasAgy: true
   property bool hasGui: true
   property int guiWindows: 0
+  property bool guiFocused: false
+  property int activeWs: 0
+  property string activeWin: ""
+  property string lastLayer: ""
+  property string lastAction: ""
 
   readonly property string scriptPath: Qt.resolvedUrl("scripts/antigravity-live.sh").toString().replace(/^file:\/\//, "")
   readonly property string workspaceDir: String(root.setting("workspaceDir", ""))
@@ -46,7 +52,7 @@ BarWidget {
   }
 
   function parseLastJson(raw) {
-    var lines = String(raw || "").split("\n")
+    const lines = String(raw || "").split("\n")
     for (let i = lines.length - 1; i >= 0; i--) {
       const line = lines[i].trim()
       if (!line) continue
@@ -69,15 +75,12 @@ BarWidget {
   }
 
   function togglePopup() {
-    if (popupOpen) {
-      close()
-    } else {
-      openPopup()
-    }
+    if (popupOpen) close()
+    else openPopup()
   }
 
   function runDetached(args) {
-    var argv = ["bash", scriptPath]
+    const argv = ["bash", scriptPath]
     for (let i = 0; i < args.length; i++) argv.push(String(args[i]))
     Quickshell.execDetached(argv)
   }
@@ -86,6 +89,7 @@ BarWidget {
     voiceError = ""
     voiceElapsed = "00:00"
     voiceActivity = strings.t("status.connecting")
+    cliAction = strings.t("status.connecting")
     voiceMuted = false
     voicePhase = "connecting"
     startProcess.command = ["bash", scriptPath, resumeExisting ? "resume" : "start", autonomyMode, workspaceDir]
@@ -93,11 +97,8 @@ BarWidget {
   }
 
   function toggleVoice() {
-    if (isActiveCall) {
-      hangupVoice()
-    } else {
-      startVoice(voicePhase === "ended")
-    }
+    if (isActiveCall) hangupVoice()
+    else startVoice(voicePhase === "ended")
   }
 
   function muteVoice() {
@@ -113,6 +114,7 @@ BarWidget {
     voicePhase = "idle"
     voiceError = ""
     voiceActivity = ""
+    cliAction = ""
     voiceMuted = false
     voiceElapsed = "00:00"
   }
@@ -122,13 +124,16 @@ BarWidget {
     voicePhase = "idle"
     voiceError = ""
     voiceActivity = ""
+    cliAction = ""
     voiceMuted = false
     voiceElapsed = "00:00"
   }
 
   function selectMode(mode) {
-    var next = (mode === "full" || mode === "plan") ? mode : "auto"
+    const next = (mode === "full" || mode === "plan") ? mode : "auto"
     autonomyMode = next
+    lastLayer = "VOICE+CLI"
+    lastAction = strings.t("event.modeChanged").arg(modeBadgeLabel())
     runDetached(["set-mode", next])
   }
 
@@ -144,11 +149,6 @@ BarWidget {
 
   function focusGui() {
     runDetached(["focus-gui", workspaceDir])
-    close()
-  }
-
-  function launchNewGui() {
-    runDetached(["launch-gui", workspaceDir])
     close()
   }
 
@@ -172,7 +172,6 @@ BarWidget {
       if (root.vertical) return glyph
       return voiceElapsed !== "" ? (glyph + " " + voiceElapsed) : glyph
     }
-    if (isConnecting) return "\u{F036C}"
     return "\u{F036C}"
   }
 
@@ -180,7 +179,7 @@ BarWidget {
     if (isLive) {
       const stateText = voiceMuted
         ? strings.t("tooltip.muted")
-        : (voiceActivity !== "" ? plainText(voiceActivity) : strings.t("tooltip.listening"))
+        : (cliAction !== "" ? plainText(cliAction) : (voiceActivity !== "" ? plainText(voiceActivity) : strings.t("tooltip.listening")))
       return strings.t("tooltip.live").arg(plainText(voiceElapsed)).arg(stateText)
     }
     if (isConnecting) return strings.t("tooltip.connecting")
@@ -191,6 +190,31 @@ BarWidget {
     if (autonomyMode === "full") return strings.t("mode.full.short")
     if (autonomyMode === "plan") return strings.t("mode.plan.short")
     return strings.t("mode.auto.short")
+  }
+
+  function cliStatusSummary() {
+    if (isLive) {
+      if (voiceMuted) return strings.t("layer.cli.muted")
+      if (cliAction !== "" && cliAction !== voiceActivity) return cliAction
+      return voiceActivity !== "" ? voiceActivity : strings.t("tooltip.listening")
+    }
+    if (isConnecting) return strings.t("status.connecting")
+    if (voicePhase === "ended") return strings.t("layer.cli.paused")
+    return strings.t("layer.cli.idle")
+  }
+
+  function desktopStatusSummary() {
+    if (activeWs > 0 && activeWin !== "") {
+      return strings.t("layer.desktop.wsWin").arg(Commons.I18n.formatNumber(activeWs)).arg(activeWin)
+    }
+    if (activeWs > 0) return strings.t("layer.desktop.ws").arg(Commons.I18n.formatNumber(activeWs))
+    return strings.t("layer.desktop.ready")
+  }
+
+  function appStatusSummary() {
+    if (guiFocused) return strings.t("layer.app.focused").arg(Commons.I18n.formatNumber(Math.max(1, guiWindows)))
+    if (guiWindows > 0) return strings.t("layer.app.open").arg(Commons.I18n.formatNumber(guiWindows))
+    return strings.t("layer.app.closed")
   }
 
   Component.onCompleted: pollStatus(false)
@@ -211,11 +235,12 @@ BarWidget {
       waitForEnd: true
       onStreamFinished: {
         if (root.voicePhase !== "connecting") return
-        var res = root.parseLastJson(text)
+        const res = root.parseLastJson(text)
         if (res && res.ok) {
           root.voicePhase = "live"
           root.voiceElapsed = String(res.elapsed || "00:00").slice(0, 16)
           root.voiceActivity = String(res.activity || "listening").slice(0, 48)
+          root.cliAction = root.voiceActivity
           root.voiceMuted = !!res.muted
         } else {
           root.voiceError = (res && res.error)
@@ -233,11 +258,16 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var res = root.parseLastJson(text)
+        const res = root.parseLastJson(text)
         if (!res) return
         root.hasAgy = res.hasAgy !== false
         root.hasGui = res.hasGui !== false
         root.guiWindows = Math.max(0, Number(res.guiWindows) || 0)
+        root.guiFocused = !!res.guiFocused
+        root.activeWs = Math.max(0, Number(res.activeWs) || 0)
+        root.activeWin = String(res.activeWin || "").slice(0, 32)
+        if (res.lastLayer !== undefined) root.lastLayer = String(res.lastLayer || "").slice(0, 16)
+        if (res.lastAction !== undefined) root.lastAction = String(res.lastAction || "").slice(0, 56)
         if (res.remote && res.remote !== "unknown") {
           root.remoteState = String(res.remote).slice(0, 24)
         }
@@ -251,6 +281,7 @@ BarWidget {
             root.voiceAttached = false
             root.voiceElapsed = "00:00"
             root.voiceActivity = ""
+            root.cliAction = ""
           }
           return
         }
@@ -259,11 +290,13 @@ BarWidget {
           root.voicePhase = "live"
           root.voiceElapsed = String(res.elapsed || root.voiceElapsed).slice(0, 16)
           root.voiceActivity = String(res.activity || "listening").slice(0, 48)
+          root.cliAction = String(res.cliAction || root.voiceActivity).slice(0, 52)
           root.voiceMuted = !!res.muted
         } else if (res.phase === "ended" && root.voicePhase === "live") {
           root.voicePhase = "ended"
           root.voiceMuted = false
           root.voiceActivity = "ended"
+          root.cliAction = ""
         }
       }
     }
@@ -275,9 +308,10 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var res = root.parseLastJson(text)
+        const res = root.parseLastJson(text)
         if (res && res.ok && res.remote) {
           root.remoteState = String(res.remote).slice(0, 24)
+          root.pollStatus(false)
         } else if (res && res.error) {
           root.voiceError = root.plainText(res.error)
           root.voicePhase = "error"
@@ -289,40 +323,13 @@ BarWidget {
   IpcHandler {
     target: root.moduleName
 
-    function toggle(): string {
-      root.togglePopup()
-      return "ok"
-    }
-
-    function open(): string {
-      root.openPopup()
-      return "ok"
-    }
-
-    function toggleVoice(): string {
-      root.toggleVoice()
-      return "ok"
-    }
-
-    function mute(): string {
-      root.muteVoice()
-      return "ok"
-    }
-
-    function focusGui(): string {
-      root.focusGui()
-      return "ok"
-    }
-
-    function newCli(): string {
-      root.launchNewCli()
-      return "ok"
-    }
-
-    function toggleRemote(): string {
-      root.toggleRemote()
-      return "ok"
-    }
+    function toggle(): string { root.togglePopup(); return "ok" }
+    function open(): string { root.openPopup(); return "ok" }
+    function toggleVoice(): string { root.toggleVoice(); return "ok" }
+    function mute(): string { root.muteVoice(); return "ok" }
+    function focusGui(): string { root.focusGui(); return "ok" }
+    function newCli(): string { root.launchNewCli(); return "ok" }
+    function toggleRemote(): string { root.toggleRemote(); return "ok" }
   }
 
   WidgetButton {
@@ -355,7 +362,7 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(340))
+    contentWidth: popup.fittedContentWidth(Style.space(356))
     contentHeight: popup.fittedContentHeight(deckCol.implicitHeight)
 
     Column {
@@ -371,11 +378,15 @@ BarWidget {
         Column {
           id: headerCol
           anchors.left: parent.left
+          anchors.right: statusPill.left
+          anchors.rightMargin: Style.space(8)
           anchors.verticalCenter: parent.verticalCenter
           spacing: Style.space(2)
 
           Text {
             textFormat: Text.PlainText
+            width: parent.width
+            elide: Text.ElideRight
             text: strings.t("title")
             color: Commons.Color.popups.text
             font.family: root.uiFont
@@ -385,6 +396,8 @@ BarWidget {
 
           Text {
             textFormat: Text.PlainText
+            width: parent.width
+            elide: Text.ElideRight
             text: strings.t("subtitle")
             color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.65)
             font.family: root.uiFont
@@ -426,7 +439,7 @@ BarWidget {
             Text {
               textFormat: Text.PlainText
               text: root.isLive
-                ? (root.voiceMuted ? strings.t("badge.muted") : strings.t("badge.live"))
+                ? (root.voiceMuted ? strings.t("badge.muted") : strings.t("badge.live") + " " + root.voiceElapsed)
                 : (root.isConnecting ? strings.t("badge.connecting") : root.modeBadgeLabel())
               color: Commons.Color.popups.text
               font.family: root.uiFont
@@ -437,69 +450,173 @@ BarWidget {
         }
       }
 
-      PanelSeparator {
-        foreground: Commons.Color.popups.text
-      }
-
-      // ── Live Voice Card ───────────────────────────────────────────────
+      // ── Live Layer Activity Monitor ("Who is doing what right now") ───
       BorderSurface {
         width: parent.width
-        implicitHeight: voiceCardCol.implicitHeight + Style.space(20)
+        implicitHeight: monitorCol.implicitHeight + Style.space(18)
         radius: Style.cornerRadius
-        color: root.isLive
-          ? Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.10)
-          : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.05)
+        color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.05)
         borderSpec: Border.flat(
-          root.voicePhase === "live" || root.voicePhase === "error"
-            ? Commons.Color.urgent
-            : (root.isConnecting ? Commons.Color.accent : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.18)),
+          root.isLive ? Commons.Color.urgent : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.18),
           1
         )
 
         Column {
-          id: voiceCardCol
+          id: monitorCol
           anchors.fill: parent
-          anchors.margins: Style.space(10)
-          spacing: Style.space(8)
+          anchors.margins: Style.space(9)
+          spacing: Style.space(6)
 
+          // Layer 1: Voice + CLI (agy)
           Item {
             width: parent.width
-            implicitHeight: Math.max(voiceTitle.implicitHeight, voiceTimerText.implicitHeight)
+            implicitHeight: Math.max(cliTag.implicitHeight, cliVal.implicitHeight)
 
-            Text {
-              id: voiceTitle
-              textFormat: Text.PlainText
+            Row {
+              id: cliTag
               anchors.left: parent.left
               anchors.verticalCenter: parent.verticalCenter
-              text: root.isLive
-                ? strings.t("voice.liveStatus").arg(root.voiceMuted ? strings.t("tooltip.muted") : (root.voiceActivity !== "" ? root.voiceActivity : strings.t("tooltip.listening")))
-                : (root.isConnecting
-                    ? strings.t("voice.connecting")
-                    : (root.voicePhase === "ended"
-                        ? strings.t("voice.ended")
-                        : (root.voicePhase === "error"
-                            ? strings.t("voice.errorTitle")
-                            : strings.t("voice.ready"))))
-              color: root.voicePhase === "error" ? Commons.Color.urgent : Commons.Color.popups.text
-              font.family: root.uiFont
-              font.pixelSize: Style.font.body
-              font.bold: true
+              spacing: Style.space(6)
+
+              Rectangle {
+                width: Style.space(6)
+                height: Style.space(6)
+                radius: width / 2
+                anchors.verticalCenter: parent.verticalCenter
+                color: root.isLive
+                  ? (root.voiceMuted ? Commons.Color.accent : Commons.Color.urgent)
+                  : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.35)
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: strings.t("layer.cli.label")
+                color: Commons.Color.popups.text
+                font.family: root.uiFont
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
             }
 
             Text {
-              id: voiceTimerText
+              id: cliVal
               textFormat: Text.PlainText
-              visible: root.isLive
               anchors.right: parent.right
+              anchors.left: cliTag.right
+              anchors.leftMargin: Style.space(8)
               anchors.verticalCenter: parent.verticalCenter
-              text: root.voiceElapsed
-              color: root.voiceMuted ? Commons.Color.accent : Commons.Color.urgent
+              horizontalAlignment: Text.AlignRight
+              elide: Text.ElideRight
+              text: root.cliStatusSummary()
+              color: root.isLive ? Commons.Color.popups.text : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.65)
               font.family: root.uiFont
               font.pixelSize: Style.font.caption
-              font.bold: true
             }
           }
 
+          // Layer 2: Desktop (Hyprland)
+          Item {
+            width: parent.width
+            implicitHeight: Math.max(deskTag.implicitHeight, deskVal.implicitHeight)
+
+            Row {
+              id: deskTag
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(6)
+
+              Rectangle {
+                width: Style.space(6)
+                height: Style.space(6)
+                radius: width / 2
+                anchors.verticalCenter: parent.verticalCenter
+                color: root.activeWs > 0 ? Commons.Color.accent : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.35)
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: strings.t("layer.desktop.label")
+                color: Commons.Color.popups.text
+                font.family: root.uiFont
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+            }
+
+            Text {
+              id: deskVal
+              textFormat: Text.PlainText
+              anchors.right: parent.right
+              anchors.left: deskTag.right
+              anchors.leftMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              horizontalAlignment: Text.AlignRight
+              elide: Text.ElideRight
+              text: root.desktopStatusSummary()
+              color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.78)
+              font.family: root.uiFont
+              font.pixelSize: Style.font.caption
+            }
+          }
+
+          // Layer 3: Antigravity Desktop App
+          Item {
+            width: parent.width
+            implicitHeight: Math.max(appTag.implicitHeight, appVal.implicitHeight)
+
+            Row {
+              id: appTag
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(6)
+
+              Rectangle {
+                width: Style.space(6)
+                height: Style.space(6)
+                radius: width / 2
+                anchors.verticalCenter: parent.verticalCenter
+                color: root.guiWindows > 0 ? Commons.Color.accent : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.35)
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: strings.t("layer.app.label")
+                color: Commons.Color.popups.text
+                font.family: root.uiFont
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+            }
+
+            Text {
+              id: appVal
+              textFormat: Text.PlainText
+              anchors.right: parent.right
+              anchors.left: appTag.right
+              anchors.leftMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              horizontalAlignment: Text.AlignRight
+              elide: Text.ElideRight
+              text: root.appStatusSummary()
+              color: root.guiWindows > 0 ? Commons.Color.accent : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.65)
+              font.family: root.uiFont
+              font.pixelSize: Style.font.caption
+            }
+          }
+
+          // Last routed action line
+          Text {
+            visible: root.lastAction !== ""
+            textFormat: Text.PlainText
+            width: parent.width
+            elide: Text.ElideRight
+            text: strings.t("layer.lastEvent").arg(root.lastLayer !== "" ? root.lastLayer : "CLI").arg(root.lastAction)
+            color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.52)
+            font.family: root.uiFont
+            font.pixelSize: Style.font.caption
+          }
+
+          // Error line if any
           Text {
             visible: root.voicePhase === "error" && root.voiceError !== ""
             textFormat: Text.PlainText
@@ -510,66 +627,66 @@ BarWidget {
             font.family: root.uiFont
             font.pixelSize: Style.font.caption
           }
-
-          // Primary voice action buttons
-          Row {
-            width: parent.width
-            spacing: Style.space(6)
-
-            Button {
-              width: root.isLive ? (parent.width - Style.space(12)) / 3 : (root.voicePhase === "ended" || root.voicePhase === "error" ? (parent.width - Style.space(6)) / 2 : parent.width)
-              bordered: true
-              selected: !root.isActiveCall
-              active: root.isLive
-              foreground: Commons.Color.popups.text
-              accent: root.isLive ? Commons.Color.urgent : Commons.Color.accent
-              iconText: root.isActiveCall ? "\u{F04DB}" : "\u{F036C}"
-              text: root.isLive
-                ? strings.t("action.end")
-                : (root.isConnecting
-                    ? strings.t("action.cancel")
-                    : (root.voicePhase === "ended" ? strings.t("action.resume") : strings.t("action.talk")))
-              onClicked: root.toggleVoice()
-            }
-
-            Button {
-              visible: root.isLive
-              width: (parent.width - Style.space(12)) / 3
-              bordered: true
-              selected: root.voiceMuted
-              foreground: Commons.Color.popups.text
-              accent: Commons.Color.accent
-              iconText: root.voiceMuted ? "\u{F036C}" : "\u{F036D}"
-              text: root.voiceMuted ? strings.t("action.unmute") : strings.t("action.mute")
-              onClicked: root.muteVoice()
-            }
-
-            Button {
-              visible: root.isLive
-              width: (parent.width - Style.space(12)) / 3
-              bordered: true
-              foreground: Commons.Color.popups.text
-              accent: Commons.Color.accent
-              iconText: "\u{F018D}"
-              text: strings.t("action.tui")
-              tooltipText: strings.t("tooltip.attachTui")
-              onClicked: root.openTui()
-            }
-
-            Button {
-              visible: root.voicePhase === "ended" || root.voicePhase === "error"
-              width: (parent.width - Style.space(6)) / 2
-              bordered: true
-              foreground: Commons.Color.popups.text
-              accent: Commons.Color.accent
-              text: strings.t("action.dismiss")
-              onClicked: root.dismissVoice()
-            }
-          }
         }
       }
 
-      // ── Autonomy Mode Selector ────────────────────────────────────────
+      // ── 1. Voice & CLI Controls ───────────────────────────────────────
+      Row {
+        width: parent.width
+        spacing: Style.space(6)
+
+        Button {
+          width: root.isLive ? (parent.width - Style.space(12)) / 3 : (root.voicePhase === "ended" || root.voicePhase === "error" ? (parent.width - Style.space(6)) / 2 : parent.width)
+          bordered: true
+          selected: !root.isActiveCall
+          active: root.isLive
+          foreground: Commons.Color.popups.text
+          accent: root.isLive ? Commons.Color.urgent : Commons.Color.accent
+          iconText: root.isActiveCall ? "\u{F04DB}" : "\u{F036C}"
+          text: root.isLive
+            ? strings.t("action.end")
+            : (root.isConnecting
+                ? strings.t("action.cancel")
+                : (root.voicePhase === "ended" ? strings.t("action.resume") : strings.t("action.talk")))
+          onClicked: root.toggleVoice()
+        }
+
+        Button {
+          visible: root.isLive
+          width: (parent.width - Style.space(12)) / 3
+          bordered: true
+          selected: root.voiceMuted
+          foreground: Commons.Color.popups.text
+          accent: Commons.Color.accent
+          iconText: root.voiceMuted ? "\u{F036C}" : "\u{F036D}"
+          text: root.voiceMuted ? strings.t("action.unmute") : strings.t("action.mute")
+          onClicked: root.muteVoice()
+        }
+
+        Button {
+          visible: root.isLive
+          width: (parent.width - Style.space(12)) / 3
+          bordered: true
+          foreground: Commons.Color.popups.text
+          accent: Commons.Color.accent
+          iconText: "\u{F018D}"
+          text: strings.t("action.viewCli")
+          tooltipText: strings.t("tooltip.attachTui")
+          onClicked: root.openTui()
+        }
+
+        Button {
+          visible: root.voicePhase === "ended" || root.voicePhase === "error"
+          width: (parent.width - Style.space(6)) / 2
+          bordered: true
+          foreground: Commons.Color.popups.text
+          accent: Commons.Color.accent
+          text: strings.t("action.dismiss")
+          onClicked: root.dismissVoice()
+        }
+      }
+
+      // ── 2. Autonomy Mode (for Voice + CLI) ────────────────────────────
       Column {
         width: parent.width
         spacing: Style.space(6)
@@ -643,82 +760,84 @@ BarWidget {
         foreground: Commons.Color.popups.text
       }
 
-      // ── Unified Surfaces (CLI · Desktop App · Remote Control) ─────────
-      Column {
+      // ── 3. Jump to App / CLI + Remote Access ──────────────────────────
+      Row {
         width: parent.width
         spacing: Style.space(6)
 
-        Text {
-          textFormat: Text.PlainText
-          text: strings.t("section.surfaces")
-          color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.7)
-          font.family: root.uiFont
-          font.pixelSize: Style.font.caption
-          font.bold: true
+        Button {
+          width: (parent.width - Style.space(6)) / 2
+          bordered: true
+          leftAlign: true
+          selected: root.guiWindows > 0
+          foreground: Commons.Color.popups.text
+          accent: Commons.Color.accent
+          iconText: "\u{F0379}"
+          text: root.guiWindows > 0
+            ? strings.t("surface.focusGuiCount").arg(Commons.I18n.formatNumber(root.guiWindows))
+            : strings.t("surface.openGui")
+          tooltipText: strings.t("tooltip.focusGui")
+          onClicked: root.focusGui()
         }
 
-        Row {
-          width: parent.width
-          spacing: Style.space(6)
-
-          Button {
-            width: (parent.width - Style.space(6)) / 2
-            bordered: true
-            leftAlign: true
-            foreground: Commons.Color.popups.text
-            accent: Commons.Color.accent
-            iconText: "\u{F018D}"
-            text: strings.t("surface.attachCli")
-            tooltipText: strings.t("tooltip.attachCli")
-            onClicked: root.openTui()
-          }
-
-          Button {
-            width: (parent.width - Style.space(6)) / 2
-            bordered: true
-            leftAlign: true
-            foreground: Commons.Color.popups.text
-            accent: Commons.Color.accent
-            iconText: "\u{F0415}"
-            text: strings.t("surface.newCli")
-            tooltipText: strings.t("tooltip.newCli")
-            onClicked: root.launchNewCli()
-          }
+        Button {
+          width: (parent.width - Style.space(6)) / 2
+          bordered: true
+          leftAlign: true
+          foreground: Commons.Color.popups.text
+          accent: Commons.Color.accent
+          iconText: "\u{F0415}"
+          text: strings.t("surface.newCli")
+          tooltipText: strings.t("tooltip.newCli")
+          onClicked: root.launchNewCli()
         }
+      }
 
-        Row {
-          width: parent.width
-          spacing: Style.space(6)
+      // Clear single-row Remote Control toggle (agy remote-control)
+      Item {
+        width: parent.width
+        implicitHeight: Math.max(remoteLabelCol.implicitHeight, remoteToggleBtn.implicitHeight)
 
-          Button {
-            width: (parent.width - Style.space(6)) / 2
-            bordered: true
-            leftAlign: true
-            selected: root.guiWindows > 0
-            foreground: Commons.Color.popups.text
-            accent: Commons.Color.accent
-            iconText: "\u{F0379}"
-            text: root.guiWindows > 0
-              ? strings.t("surface.focusGuiCount").arg(Commons.I18n.formatNumber(root.guiWindows))
-              : strings.t("surface.openGui")
-            tooltipText: strings.t("tooltip.focusGui")
-            onClicked: root.focusGui()
+        Column {
+          id: remoteLabelCol
+          anchors.left: parent.left
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(1)
+
+          Text {
+            textFormat: Text.PlainText
+            text: strings.t("remote.title")
+            color: Commons.Color.popups.text
+            font.family: root.uiFont
+            font.pixelSize: Style.font.caption
+            font.bold: true
           }
 
-          Button {
-            width: (parent.width - Style.space(6)) / 2
-            bordered: true
-            leftAlign: true
-            selected: root.remoteState === "running"
-            foreground: Commons.Color.popups.text
-            accent: Commons.Color.accent
-            iconText: "\u{F011C}"
+          Text {
+            textFormat: Text.PlainText
             text: root.remoteState === "running"
-              ? strings.t("surface.remoteOn")
-              : strings.t("surface.remoteOff")
-            tooltipText: strings.t("tooltip.remote")
-            onClicked: root.toggleRemote()
+              ? strings.t("remote.descOn")
+              : strings.t("remote.descOff")
+            color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.58)
+            font.family: root.uiFont
+            font.pixelSize: Style.font.caption
           }
+        }
+
+        Button {
+          id: remoteToggleBtn
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          bordered: true
+          selected: root.remoteState === "running"
+          foreground: Commons.Color.popups.text
+          accent: Commons.Color.accent
+          iconText: "\u{F011C}"
+          text: root.remoteState === "running"
+            ? strings.t("remote.btnOn")
+            : strings.t("remote.btnOff")
+          tooltipText: strings.t("tooltip.remote")
+          onClicked: root.toggleRemote()
         }
       }
 
@@ -728,7 +847,7 @@ BarWidget {
         width: parent.width
         wrapMode: Text.Wrap
         text: strings.t("footer.hint")
-        color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.55)
+        color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.52)
         font.family: root.uiFont
         font.pixelSize: Style.font.caption
       }

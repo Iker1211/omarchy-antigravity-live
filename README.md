@@ -35,6 +35,10 @@ Most desktop voice plugins bolt local Whisper + Piper pipelines onto a prompt wr
 
 ## Features
 
+- **Live 3-Layer Activity Monitor** — Always know exactly which layer is acting right now:
+  - **VOICE + CLI (`agy`)** — Shows real-time voice & CLI status (`listening`, `Running command…`, `Editing file…`, `Thinking…`).
+  - **DESKTOP (`Hyprland`)** — Shows active workspace and focused window (`WS 3 · antigravity-live`).
+  - **APP (`Antigravity`)** — Shows open Antigravity Desktop App window count and focus state.
 - **One-Click Real-Time Voice from the Bar** — Right-click the bar icon to start or hang up a live Gemini voice session immediately. While live, the bar shows a compact elapsed timer (`02:14`) and mute indicator.
 - **Three Explicit Autonomy Modes** — Switch how much freedom your voice agent gets before starting a call:
   - **Auto** (`--mode auto`, default) — Balanced mode that follows your normal Antigravity approval rules.
@@ -148,10 +152,9 @@ Contributions for additional locales are welcome!
 
 ## Removal
 
-Remove the widget from your bar and uninstall the plugin:
+Uninstall the plugin (which also removes its widget from the bar):
 
 ```bash
-omarchy bar remove io.github.iker1211.antigravity-live
 omarchy plugin remove io.github.iker1211.antigravity-live --yes
 ```
 
