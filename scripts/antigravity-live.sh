@@ -14,6 +14,7 @@ EXT_TIMEOUT_SEC=4
 
 SESSION="omarchy-gemini-live"
 SESSION_TARGET="=$SESSION"
+PANE_TARGET="=$SESSION:"
 STATE_DIR="${XDG_RUNTIME_DIR:-$HOME/.cache}/antigravity-live"
 MODE_FILE="$STATE_DIR/mode"
 CU_FILE="$STATE_DIR/computer-use"
@@ -59,9 +60,9 @@ run_bounded() {
   local secs="$1"
   shift
   if command -v timeout >/dev/null 2>&1; then
-    timeout --kill-after=2s "${secs}s" "$@"
+    timeout --kill-after=2s "${secs}s" "$@" 8>&- 9>&-
   else
-    "$@"
+    "$@" 8>&- 9>&-
   fi
 }
 
@@ -184,7 +185,7 @@ tmux_session_state() {
 }
 
 tmux_capture_pane() {
-  run_bounded 3 tmux capture-pane -pt "$SESSION_TARGET" 2>/dev/null
+  run_bounded 3 tmux capture-pane -pt "$PANE_TARGET" 2>/dev/null
 }
 
 tmux_list_clients_checked() {
@@ -559,7 +560,7 @@ stop_voice_capture() {
     return 1
   fi
 
-  run_bounded 3 tmux send-keys -t "$SESSION_TARGET" F7 >/dev/null 2>&1 || true
+  run_bounded 3 tmux send-keys -t "$PANE_TARGET" F7 >/dev/null 2>&1 || true
 
   local i pane cap_rc verified_idle=0
   for ((i = 0; i < 7; i++)); do
@@ -583,7 +584,7 @@ stop_voice_capture() {
       fi
     fi
     if (( i == 3 )); then
-      run_bounded 3 tmux send-keys -t "$SESSION_TARGET" F7 >/dev/null 2>&1 || true
+      run_bounded 3 tmux send-keys -t "$PANE_TARGET" F7 >/dev/null 2>&1 || true
     fi
   done
 
@@ -672,7 +673,7 @@ wait_for_live() {
       return 1
     fi
     if (( i == 6 )) && ! pane_is_connecting "$pane"; then
-      run_bounded 3 tmux send-keys -t "$SESSION_TARGET" F6 >/dev/null 2>&1 || true
+      run_bounded 3 tmux send-keys -t "$PANE_TARGET" F6 >/dev/null 2>&1 || true
     fi
     sleep 0.25
   done
@@ -767,7 +768,7 @@ case "$cmd" in
       else
         need_new=0
         if (( cap_rc == 0 )) && ! pane_is_connecting "$pane"; then
-          run_bounded 3 tmux send-keys -t "$SESSION_TARGET" F6 >/dev/null 2>&1 || true
+          run_bounded 3 tmux send-keys -t "$PANE_TARGET" F6 >/dev/null 2>&1 || true
         fi
       fi
     fi
@@ -782,8 +783,8 @@ case "$cmd" in
         emit_err "Could not start tmux session: $(clean_err "$new_err")"
         exit 0
       fi
-      run_bounded 3 tmux set-option -t "$SESSION_TARGET" status off >/dev/null 2>&1 || true
-      run_bounded 3 tmux set-option -t "$SESSION_TARGET" mouse on >/dev/null 2>&1 || true
+      run_bounded 3 tmux set-option -t "$PANE_TARGET" status off >/dev/null 2>&1 || true
+      run_bounded 3 tmux set-option -t "$PANE_TARGET" mouse on >/dev/null 2>&1 || true
 
       ready=0
       for ((i = 0; i < 40; i++)); do
@@ -808,7 +809,7 @@ case "$cmd" in
       fi
 
       sleep 0.3
-      run_bounded 3 tmux send-keys -t "$SESSION_TARGET" F6 >/dev/null 2>&1 || true
+      run_bounded 3 tmux send-keys -t "$PANE_TARGET" F6 >/dev/null 2>&1 || true
     fi
 
     if wait_for_live 36 "$mode"; then
@@ -848,7 +849,7 @@ case "$cmd" in
       exit 0
     fi
     if ! pane_is_connecting "$pane"; then
-      run_bounded 3 tmux send-keys -t "$SESSION_TARGET" F6 >/dev/null 2>&1 || true
+      run_bounded 3 tmux send-keys -t "$PANE_TARGET" F6 >/dev/null 2>&1 || true
     fi
     if wait_for_live 36 "$mode"; then
       STARTED_OK=1
@@ -1180,7 +1181,7 @@ case "$cmd" in
       jq -cn '{ok:false,muted:false,error:"Voice session is not currently live"}'
       exit 0
     fi
-    if ! run_bounded 3 tmux send-keys -t "$SESSION_TARGET" F6 >/dev/null 2>&1; then
+    if ! run_bounded 3 tmux send-keys -t "$PANE_TARGET" F6 >/dev/null 2>&1; then
       jq -cn '{ok:false,muted:false,error:"Could not send mute toggle to CLI session"}'
       exit 0
     fi

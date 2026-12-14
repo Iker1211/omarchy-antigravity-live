@@ -17,7 +17,7 @@ import tempfile
 import time
 
 SERVER_NAME = "antigravity-live-desktop"
-SERVER_VERSION = "1.3.1"
+SERVER_VERSION = "1.3.2"
 MAX_MESSAGE_BYTES = 1024 * 1024
 MAX_CLIPBOARD_BYTES = 65536
 ADDR_RE = re.compile(r"^0x[0-9a-fA-F]+$")
