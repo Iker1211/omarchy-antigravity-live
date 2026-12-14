@@ -8,13 +8,18 @@ Antigravity App, and Antigravity IDE.
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import time
 
 SERVER_NAME = "antigravity-live-desktop"
-SERVER_VERSION = "1.2.2"
+SERVER_VERSION = "1.3.0"
+MAX_MESSAGE_BYTES = 1024 * 1024
+ADDR_RE = re.compile(r"^0x[0-9a-fA-F]+$")
+MONITOR_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
 STATE_DIR = os.path.join(
     os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache"),
     "antigravity-live",
@@ -24,11 +29,13 @@ CU_STATE_FILE = os.path.join(STATE_DIR, "computer-use")
 
 
 def is_desktop_access_enabled():
-    """Per-call runtime kill-switch: immediately blocks tool execution in already-running
-    sessions the moment Computer Use is turned off."""
+    """Per-call runtime gate checked before starting each tool request.
+    Applies to sessions running this helper and requests not yet started."""
     try:
+        if os.path.islink(CU_STATE_FILE):
+            return False
         with open(CU_STATE_FILE, "r", encoding="utf-8") as fh:
-            return fh.read().strip() == "on"
+            return fh.read(16).strip() == "on"
     except OSError:
         return False
 
@@ -41,14 +48,17 @@ def run_cmd(argv, timeout=8, input_bytes=None):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=timeout,
+            shell=False,
         )
         return proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        return 124, "", f"Command timed out after {timeout}s"
     except Exception as exc:
         return 1, "", str(exc)
 
 
 def hypr_json(subcmd):
-    rc, out, _ = run_cmd(["hyprctl", subcmd, "-j"])
+    rc, out, _ = run_cmd(["hyprctl", subcmd, "-j"], timeout=5)
     if rc != 0:
         return None
     try:
@@ -58,11 +68,11 @@ def hypr_json(subcmd):
 
 
 def hypr_eval_or_dispatch(lua_expr, classic_args=None):
-    rc, out, err = run_cmd(["hyprctl", "eval", lua_expr])
+    rc, out, err = run_cmd(["hyprctl", "eval", lua_expr], timeout=5)
     if rc == 0 and "error:" not in (out + err).lower():
         return True, out.strip() or "ok"
     if classic_args:
-        rc2, out2, err2 = run_cmd(["hyprctl", "dispatch", *classic_args])
+        rc2, out2, err2 = run_cmd(["hyprctl", "dispatch", *classic_args], timeout=5)
         if rc2 == 0 and "error:" not in (out2 + err2).lower():
             return True, out2.strip() or "ok"
         return False, (err2 or out2 or err or out).strip()
@@ -76,17 +86,17 @@ def lua_quote(value):
 def find_window(address=None, win_class=None, title=None):
     clients = hypr_json("clients") or []
     if address:
-        target = address.lower()
+        target = str(address).lower()
         for c in clients:
             if str(c.get("address", "")).lower() == target:
                 return c
     if win_class:
-        needle = win_class.lower()
+        needle = str(win_class).lower()
         for c in clients:
             if needle in str(c.get("class", "")).lower() or needle in str(c.get("initialClass", "")).lower():
                 return c
     if title:
-        needle = title.lower()
+        needle = str(title).lower()
         for c in clients:
             if needle in str(c.get("title", "")).lower():
                 return c
@@ -129,7 +139,16 @@ def tool_active_state(_args):
             "class": aw.get("class", ""),
             "title": str(aw.get("title", ""))[:100],
         },
-        "monitors": [{"name": m.get("name"), "width": m.get("width"), "height": m.get("height"), "scale": m.get("scale"), "focused": m.get("focused")} for m in mons],
+        "monitors": [
+            {
+                "name": m.get("name"),
+                "width": m.get("width"),
+                "height": m.get("height"),
+                "scale": m.get("scale"),
+                "focused": m.get("focused"),
+            }
+            for m in mons
+        ],
         "capabilities": tools,
     }
 
@@ -147,19 +166,34 @@ def tool_focus_window(args):
     win = find_window(args.get("address"), args.get("class"), args.get("title"))
     if not win:
         return {"ok": False, "error": "No matching window found"}
-    addr = win.get("address", "")
+    addr = str(win.get("address", ""))
+    if not ADDR_RE.match(addr):
+        return {"ok": False, "error": "Invalid window address"}
     lua = f"hl.dispatch(hl.dsp.focus({{ window = {lua_quote('address:' + addr)} }}))"
     ok, msg = hypr_eval_or_dispatch(lua, ["focuswindow", f"address:{addr}"])
-    return {"ok": ok, "window": {"address": addr, "class": win.get("class"), "title": win.get("title"), "workspace": (win.get("workspace") or {}).get("id", 0)}, "result": msg}
+    return {
+        "ok": ok,
+        "window": {
+            "address": addr,
+            "class": win.get("class"),
+            "title": win.get("title"),
+            "workspace": (win.get("workspace") or {}).get("id", 0),
+        },
+        "result": msg,
+    }
 
 
 def tool_move_window(args):
     ws = int(args.get("workspace", 1))
+    if ws < 1 or ws > 20:
+        return {"ok": False, "error": "workspace must be between 1 and 20"}
     follow = bool(args.get("follow", True))
     win = find_window(args.get("address"), args.get("class"), args.get("title"))
     if not win:
         return {"ok": False, "error": "No matching window found"}
-    addr = win.get("address", "")
+    addr = str(win.get("address", ""))
+    if not ADDR_RE.match(addr):
+        return {"ok": False, "error": "Invalid window address"}
     follow_lua = "true" if follow else "false"
     lua = f"hl.dispatch(hl.dsp.window.move({{ workspace = {lua_quote(str(ws))}, follow = {follow_lua}, window = {lua_quote('address:' + addr)} }}))"
     ok, msg = hypr_eval_or_dispatch(lua, ["movetoworkspace" if follow else "movetoworkspacesilent", f"{ws},address:{addr}"])
@@ -172,23 +206,44 @@ def tool_launch_app(args):
         return {"ok": False, "error": "command is required"}
     ws = args.get("workspace")
     if ws is not None:
-        tool_switch_workspace({"workspace": int(ws)})
+        sw = tool_switch_workspace({"workspace": int(ws)})
+        if not sw.get("ok"):
+            return sw
         time.sleep(0.2)
-    # Launch cleanly detached in background
+
     bin_alias = {
-        "chrome": shutil.which("google-chrome-stable") or shutil.which("google-chrome") or shutil.which("chromium") or "google-chrome-stable",
-        "google-chrome": shutil.which("google-chrome-stable") or shutil.which("google-chrome") or "google-chrome-stable",
-        "antigravity": shutil.which("antigravity") or "antigravity",
+        "chrome": shutil.which("google-chrome-stable") or shutil.which("google-chrome") or shutil.which("chromium"),
+        "google-chrome": shutil.which("google-chrome-stable") or shutil.which("google-chrome"),
+        "antigravity": shutil.which("antigravity"),
     }
     lower = cmd.lower()
     if lower in bin_alias:
-        argv = [bin_alias[lower]]
+        exe = bin_alias[lower]
+        if not exe:
+            return {"ok": False, "error": f"Executable for '{cmd}' not found"}
+        argv = [exe]
         if lower in ("chrome", "google-chrome"):
             argv.append("--new-window")
     else:
-        argv = ["bash", "-lc", cmd]
+        try:
+            argv = shlex.split(cmd)
+        except ValueError as exc:
+            return {"ok": False, "error": f"Invalid command syntax: {exc}"}
+        if not argv:
+            return {"ok": False, "error": "command is empty"}
+        resolved = shutil.which(argv[0])
+        if not resolved:
+            return {"ok": False, "error": f"Executable not found on PATH: {argv[0]}"}
+        argv[0] = resolved
+
     try:
-        subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        subprocess.Popen(
+            argv,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            shell=False,
+        )
         return {"ok": True, "launched": argv, "workspace": ws}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
@@ -200,14 +255,20 @@ def tool_screenshot(args):
     out_path = os.path.join(STATE_DIR, "screen.png")
     argv = ["grim"]
     output_name = args.get("monitor")
-    if not output_name:
+    if output_name is not None:
+        output_name = str(output_name).strip()
+        if output_name and not MONITOR_RE.match(output_name):
+            return {"ok": False, "error": "Invalid monitor name"}
+    else:
         mons = hypr_json("monitors") or []
         for m in mons:
             if m.get("focused"):
-                output_name = m.get("name")
+                cand = str(m.get("name") or "")
+                if MONITOR_RE.match(cand):
+                    output_name = cand
                 break
     if output_name:
-        argv += ["-o", str(output_name)]
+        argv += ["-o", output_name]
     argv.append(out_path)
     rc, _, err = run_cmd(argv, timeout=10)
     if rc != 0:
@@ -221,9 +282,10 @@ def tool_type_text(args):
     text = str(args.get("text", ""))
     if not text:
         return {"ok": False, "error": "text is required"}
+    if len(text) > 4000:
+        return {"ok": False, "error": "text exceeds 4000 character limit"}
     press_enter = bool(args.get("enter", False))
-    argv = ["wtype", "--", text]
-    rc, _, err = run_cmd(argv, timeout=8)
+    rc, _, err = run_cmd(["wtype", "--", text], timeout=8)
     if rc != 0:
         return {"ok": False, "error": err.strip() or "wtype failed"}
     if press_enter:
@@ -260,10 +322,10 @@ TOOLS = [
     },
     {
         "name": "desktop_switch_workspace",
-        "description": "Switch Hyprland to a target workspace number (1-10) using Omarchy's native Lua IPC.",
+        "description": "Switch Hyprland to a target workspace number (1-20) using Omarchy's native Lua IPC.",
         "inputSchema": {
             "type": "object",
-            "properties": {"workspace": {"type": "integer", "description": "Workspace number (1-10)"}},
+            "properties": {"workspace": {"type": "integer", "description": "Workspace number (1-20)"}},
             "required": ["workspace"],
         },
         "handler": tool_switch_workspace,
@@ -299,7 +361,7 @@ TOOLS = [
     },
     {
         "name": "desktop_launch_app",
-        "description": "Launch a desktop app (e.g. 'chrome', 'antigravity', or any binary/command), optionally switching to a target workspace first.",
+        "description": "Launch a desktop app executable (e.g. 'chrome', 'antigravity', or an executable with arguments; no shell expansion), optionally switching to a target workspace first.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -439,15 +501,20 @@ def handle_request(req):
 def main():
     stdin = sys.stdin.buffer
     while True:
-        line = stdin.readline()
+        line = stdin.readline(MAX_MESSAGE_BYTES)
         if not line:
             break
         if line.startswith(b"Content-Length:"):
-            length = int(line.split(b":", 1)[1].strip())
+            try:
+                length = int(line.split(b":", 1)[1].strip())
+            except ValueError:
+                continue
             while True:
-                h = stdin.readline()
+                h = stdin.readline(4096)
                 if not h or h in (b"\r\n", b"\n"):
                     break
+            if length <= 0 or length > MAX_MESSAGE_BYTES:
+                continue
             raw = stdin.read(length)
             framed = True
         else:

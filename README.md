@@ -146,13 +146,19 @@ Contributions for additional locales are welcome!
 
 ## Security & Privacy
 
-- **Zero background network calls or telemetry** — the plugin only talks to your local `agy` CLI, `tmux`, and `hyprctl`.
-- **No elevated privileges required** — runs strictly as your user inside `omarchy-shell`, storing only the selected autonomy mode (`auto` / `full` / `plan`) in an owner-only `$XDG_RUNTIME_DIR/antigravity-live` folder.
-- **Explicit autonomy opt-in & fail-closed verification** — defaults to `auto` mode. Enabling or disabling **Optimal Computer Use** verifies `agy mcp enable` / `agy mcp disable` against `agy mcp list` before updating UI state. If `agy mcp list` fails or returns unrecognized output, the plugin reports an **`unknown`** registration state (never treating a failed query as absent or disabled) and surfaces the error directly in the panel.
+- **Zero background network calls or telemetry** — the plugin only talks to your local `agy` CLI, `tmux`, and `hyprctl`, with bounded timeouts on every external command and QML process watchdogs so stalled tools cannot lock the UI.
+- **No elevated privileges required** — runs strictly as your user inside `omarchy-shell`, storing local state in an owner-only `$XDG_RUNTIME_DIR/antigravity-live` folder (rejecting symlinks and using atomic writes).
+- **Prompt local revocation & separate MCP registration reporting:**
+  - Defaults to `auto` mode. When disabling **Optimal Computer Use** (or downgrading from `Full PC` to `Auto`/`Plan`), the local desktop-access gate (`$XDG_RUNTIME_DIR/antigravity-live/computer-use`) is switched to `off` **immediately** before running bounded `agy mcp disable` and `agy mcp list` checks.
+  - Local gate state (`Gate: ON / OFF`) and external `agy mcp` registration state (`enabled | revoked | unknown | unavailable`) are tracked and displayed **separately**. If `agy mcp` stalls, fails, or returns unrecognized output, the local gate remains `OFF`, the unverified registration state is reported in urgent color, and the widget remains unblocked for retry.
 - **Effect of disabling on already-running sessions:**
-  - **Desktop MCP tools (`scripts/desktop-mcp.py`):** Once `agy mcp disable` succeeds and `agy mcp list` confirms the registration is `disabled` or `absent`, the runtime state file is switched to `off`. In **sessions running the updated `scripts/desktop-mcp.py` helper**, any **new desktop tool request that has not yet started** is rejected immediately by the per-call runtime check. Already-in-flight tool calls and sessions started with an older helper binary are not interrupted mid-call; restart existing sessions to ensure full isolation.
+  - **Desktop MCP tools (`scripts/desktop-mcp.py`):** Because the local gate switches to `off` immediately, **sessions running the updated `scripts/desktop-mcp.py` helper** reject any **new desktop tool request that has not yet started** right away. Already-in-flight tool calls and sessions started with an older helper binary are not interrupted mid-call; restart existing sessions for full isolation.
   - **CLI process flags (`--dangerously-skip-permissions` / `--model`):** Process-level CLI flags persist for the lifetime of an already-started `agy` process; the panel notifies you to end and restart any active live call to drop CLI auto-approve flags.
-- **Safe QML rendering** — all dynamic text uses `Text.PlainText` and tooltip sanitization.
+- **Microphone capture lifecycle & visibility:**
+  - While a live voice call is active, the bar icon remains visibly highlighted in urgent color with a live elapsed timer (`MM:SS`, or muted glyph when muted), and the popup explicitly displays active microphone status.
+  - **Desktop lock (`bar.sessionLocked`):** Locking the desktop automatically ends live voice capture (`F7` + verified cleanup of unattached background sessions), blocks new voice starts while locked, and displays a notice on unlock.
+  - **Widget disabled or unloaded (`Component.onDestruction`):** When the last mounted instance of the widget is disabled, removed from the bar, or unloaded, live voice capture is automatically ended (`F7` + unattached `tmux` session cleanup) so no hidden background microphone session survives without a visible bar indicator.
+- **Shell-free app launching & safe QML rendering** — `scripts/desktop-mcp.py` launches executables directly (`shell=False`, `shlex.split` + `PATH` resolution, strict address/monitor validation), `scripts/antigravity-live.sh` passes argument arrays directly to `tmux` / `omarchy-launch-tui` (no `bash -lc` interpolation), and all QML text uses `Text.PlainText` with tooltip sanitization.
 
 ---
 

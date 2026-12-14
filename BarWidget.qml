@@ -11,7 +11,7 @@ BarWidget {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  // Live voice, CLI, Optimal Computer Use, Hyprland, and App state
+  // Live voice, CLI, local desktop gate, external MCP registration, Hyprland, and App state
   property bool popupOpen: false
   property string voicePhase: "idle" // idle | connecting | live | ended | error
   property string voiceElapsed: "00:00"
@@ -20,8 +20,9 @@ BarWidget {
   property bool voiceMuted: false
   property bool voiceAttached: false
   property string voiceError: ""
+  property string voiceNotice: ""
   property string autonomyMode: String(root.setting("autonomyMode", "auto"))
-  property bool computerUse: false
+  property bool localGate: false
   property bool mcpReady: false
   property string mcpState: "unchecked" // enabled | disabled | absent | unknown | unavailable | unchecked
   property string mcpError: ""
@@ -29,7 +30,8 @@ BarWidget {
   property string cuNotice: ""
   property string optimalModel: "Orchestrator (Neon)"
   property string cuStack: "Hyprland MCP · grim · wtype · /browser"
-  property string remoteState: "unknown" // running | stopped | unavailable | unknown
+  property string remoteState: "unchecked" // running | stopped | unknown | unavailable | unchecked
+  property string remoteError: ""
   property bool hasAgy: true
   property bool hasGui: true
   property int guiWindows: 0
@@ -45,6 +47,8 @@ BarWidget {
   readonly property bool isLive: voicePhase === "live"
   readonly property bool isConnecting: voicePhase === "connecting"
   readonly property bool isActiveCall: isLive || isConnecting
+  readonly property bool sessionLocked: bar ? !!bar.sessionLocked : false
+  readonly property bool hasRegistrationWarning: mcpState === "unknown" || (!localGate && mcpState === "enabled")
   readonly property color barFg: bar ? bar.barForeground : Commons.Color.foreground
   readonly property color barUrgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property string uiFont: bar && bar.fontFamily ? bar.fontFamily : Style.font.family
@@ -75,6 +79,7 @@ BarWidget {
   function close() { popupOpen = false }
 
   function openPopup() {
+    if (sessionLocked) return
     popupOpen = true
     pollStatus(true)
   }
@@ -91,7 +96,13 @@ BarWidget {
   }
 
   function startVoice(resumeExisting) {
+    if (sessionLocked) {
+      voiceError = strings.t("voice.blockedLocked")
+      voicePhase = "error"
+      return
+    }
     voiceError = ""
+    voiceNotice = ""
     voiceElapsed = "00:00"
     voiceActivity = strings.t("status.connecting")
     cliAction = strings.t("status.connecting")
@@ -99,10 +110,11 @@ BarWidget {
     voicePhase = "connecting"
     startProcess.command = ["bash", scriptPath, resumeExisting ? "resume" : "start", autonomyMode, workspaceDir]
     startProcess.running = true
+    startWatchdog.restart()
   }
 
   function toggleVoice() {
-    if (isActiveCall) hangupVoice()
+    if (isActiveCall) hangupVoice("user")
     else startVoice(voicePhase === "ended")
   }
 
@@ -113,21 +125,21 @@ BarWidget {
     pollStatus(false)
   }
 
-  function hangupVoice() {
+  function hangupVoice(reason) {
+    startWatchdog.stop()
     if (startProcess.running) startProcess.running = false
-    runDetached(["hangup"])
-    voicePhase = "idle"
-    voiceError = ""
-    voiceActivity = ""
-    cliAction = ""
-    voiceMuted = false
-    voiceElapsed = "00:00"
+    const why = String(reason || "user")
+    if (hangupProcess.running) hangupProcess.running = false
+    hangupProcess.command = ["bash", scriptPath, "hangup", why]
+    hangupProcess.running = true
+    hangupWatchdog.restart()
   }
 
   function dismissVoice() {
     runDetached(["dismiss"])
     voicePhase = "idle"
     voiceError = ""
+    voiceNotice = ""
     voiceActivity = ""
     cliAction = ""
     voiceMuted = false
@@ -139,9 +151,10 @@ BarWidget {
     if (cuProcess.running) return
     cuError = ""
     cuNotice = ""
-    if (next !== "full" && (computerUse || mcpReady || mcpState === "unknown" || mcpState === "enabled")) {
+    if (next !== "full" && (localGate || mcpReady || mcpState === "unknown" || mcpState === "enabled")) {
       cuProcess.command = ["bash", scriptPath, "set-mode", next]
       cuProcess.running = true
+      cuWatchdog.restart()
       return
     }
     autonomyMode = next
@@ -156,27 +169,33 @@ BarWidget {
     cuNotice = ""
     cuProcess.command = ["bash", scriptPath, "set-computer-use", "toggle"]
     cuProcess.running = true
+    cuWatchdog.restart()
   }
 
   function openTui() {
+    if (sessionLocked) return
     runDetached(["open-tui", workspaceDir])
     close()
   }
 
   function launchNewCli() {
+    if (sessionLocked) return
     runDetached(["new-cli", autonomyMode, workspaceDir])
     close()
   }
 
   function focusGui() {
+    if (sessionLocked) return
     runDetached(["focus-gui", workspaceDir])
     close()
   }
 
   function toggleRemote() {
     if (remoteProcess.running) return
+    remoteError = ""
     remoteProcess.command = ["bash", scriptPath, "remote-toggle"]
     remoteProcess.running = true
+    remoteWatchdog.restart()
   }
 
   function pollStatus(includeFull) {
@@ -185,6 +204,7 @@ BarWidget {
       ? ["bash", scriptPath, "status", "--full"]
       : ["bash", scriptPath, "status"]
     statusProcess.running = true
+    statusWatchdog.restart()
   }
 
   function barLabelText() {
@@ -208,7 +228,7 @@ BarWidget {
   }
 
   function modeBadgeLabel() {
-    if (computerUse) return strings.t("cu.badgeShort")
+    if (localGate) return strings.t("cu.badgeShort")
     if (autonomyMode === "full") return strings.t("mode.full.short")
     if (autonomyMode === "plan") return strings.t("mode.plan.short")
     return strings.t("mode.auto.short")
@@ -243,14 +263,136 @@ BarWidget {
     return strings.t("tooltip.appRow").arg(deskPart)
   }
 
+  function cuStateLine() {
+    const gateLabel = localGate ? strings.t("cu.gateOn") : strings.t("cu.gateOff")
+    if (mcpState === "unknown") return strings.t("cu.regLine").arg(gateLabel).arg(strings.t("cu.regUnknown"))
+    if (mcpState === "unavailable") return strings.t("cu.regLine").arg(gateLabel).arg(strings.t("cu.regUnavailable"))
+    if (mcpState === "enabled") return strings.t("cu.regLine").arg(gateLabel).arg(strings.t("cu.regEnabled"))
+    if (mcpState === "disabled" || mcpState === "absent") return strings.t("cu.regLine").arg(gateLabel).arg(strings.t("cu.regRevoked"))
+    return localGate ? strings.t("cu.modelLine").arg(optimalModel) : strings.t("cu.hintOff")
+  }
+
+  // Enforce microphone capture policy on desktop lock: stop live mic capture
+  // immediately and close the popup so audio never captures on a locked screen.
+  onSessionLockedChanged: {
+    if (sessionLocked) {
+      close()
+      if (isActiveCall) {
+        hangupVoice("screen-lock")
+      }
+    }
+  }
+
   Component.onCompleted: pollStatus(true)
+
+  // Enforce microphone capture policy on widget disable / removal / unload:
+  // when the last mounted instance of this widget is destroyed, stop live
+  // voice capture so no hidden background mic session survives without UI.
+  Component.onDestruction: {
+    let otherInstances = 0
+    if (bar && typeof bar.moduleWidgets === "function") {
+      const peers = bar.moduleWidgets(moduleName) || []
+      for (let i = 0; i < peers.length; i++) {
+        if (peers[i] && peers[i] !== root) otherInstances++
+      }
+    }
+    if (otherInstances === 0 && isActiveCall) {
+      Quickshell.execDetached(["bash", scriptPath, "hangup", "widget-unloaded"])
+    }
+  }
 
   Timer {
     id: statusTimer
     interval: root.pollMs
     repeat: true
-    running: !root.underFullscreen && (root.popupOpen || root.voicePhase === "live" || root.voicePhase === "ended")
+    running: !root.sessionLocked && (root.popupOpen || root.voicePhase === "live" || root.voicePhase === "ended")
     onTriggered: root.pollStatus(root.popupOpen)
+  }
+
+  // Watchdogs ensure no stalled external command can ever lock widget buttons.
+  Timer {
+    id: cuWatchdog
+    interval: 15000
+    repeat: false
+    onTriggered: {
+      if (cuProcess.running) {
+        cuProcess.running = false
+        root.mcpState = "unknown"
+        root.cuError = strings.t("cu.errorTimeout")
+      }
+    }
+  }
+
+  Timer {
+    id: remoteWatchdog
+    interval: 12000
+    repeat: false
+    onTriggered: {
+      if (remoteProcess.running) {
+        remoteProcess.running = false
+        root.remoteState = "unknown"
+        root.remoteError = strings.t("remote.errorTimeout")
+      }
+    }
+  }
+
+  Timer {
+    id: statusWatchdog
+    interval: 10000
+    repeat: false
+    onTriggered: {
+      if (statusProcess.running) statusProcess.running = false
+    }
+  }
+
+  Timer {
+    id: startWatchdog
+    interval: 25000
+    repeat: false
+    onTriggered: {
+      if (startProcess.running) {
+        startProcess.running = false
+        root.voiceError = strings.t("error.startTimeout")
+        root.voicePhase = "error"
+      }
+    }
+  }
+
+  Timer {
+    id: hangupWatchdog
+    interval: 8000
+    repeat: false
+    onTriggered: {
+      if (hangupProcess.running) {
+        hangupProcess.running = false
+        root.voiceError = strings.t("voice.stopUnverified")
+        root.pollStatus(false)
+      }
+    }
+  }
+
+  Process {
+    id: hangupProcess
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        hangupWatchdog.stop()
+        const res = root.parseLastJson(text)
+        if (res && res.stopped) {
+          root.voicePhase = "idle"
+          root.voiceError = ""
+          root.voiceActivity = ""
+          root.cliAction = ""
+          root.voiceMuted = false
+          root.voiceElapsed = "00:00"
+          root.voiceNotice = (res.reason === "screen-lock") ? strings.t("voice.stoppedLock") : ""
+        } else {
+          root.voiceError = strings.t("voice.stopUnverified")
+          root.pollStatus(false)
+        }
+      }
+    }
   }
 
   Process {
@@ -259,6 +401,7 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        startWatchdog.stop()
         if (root.voicePhase !== "connecting") return
         const res = root.parseLastJson(text)
         if (res && res.ok) {
@@ -283,10 +426,11 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        cuWatchdog.stop()
         const res = root.parseLastJson(text)
         if (res && res.ok) {
           root.cuError = ""
-          root.computerUse = !!res.computerUse
+          root.localGate = res.localGate !== undefined ? !!res.localGate : !!res.computerUse
           root.mcpReady = !!res.mcpReady
           if (res.mcpState) root.mcpState = String(res.mcpState).slice(0, 24)
           root.mcpError = ""
@@ -294,7 +438,7 @@ BarWidget {
           if (res.optimalModel) root.optimalModel = String(res.optimalModel).slice(0, 40)
           if (res.cuStack) root.cuStack = String(res.cuStack).slice(0, 64)
           if (res.runningSession) {
-            root.cuNotice = root.computerUse
+            root.cuNotice = root.localGate
               ? strings.t("cu.noticeEnabledRunning")
               : strings.t("cu.noticeDisabledRunning")
           } else {
@@ -302,7 +446,8 @@ BarWidget {
           }
           root.pollStatus(true)
         } else {
-          if (res && res.computerUse !== undefined) root.computerUse = !!res.computerUse
+          if (res && res.localGate !== undefined) root.localGate = !!res.localGate
+          else if (res && res.computerUse !== undefined) root.localGate = !!res.computerUse
           if (res && res.mcpReady !== undefined) root.mcpReady = !!res.mcpReady
           if (res && res.mcpState) root.mcpState = String(res.mcpState).slice(0, 24)
           if (res && (res.mode === "full" || res.mode === "auto" || res.mode === "plan")) root.autonomyMode = res.mode
@@ -322,6 +467,7 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        statusWatchdog.stop()
         const res = root.parseLastJson(text)
         if (!res) return
         root.hasAgy = res.hasAgy !== false
@@ -330,7 +476,8 @@ BarWidget {
         root.guiFocused = !!res.guiFocused
         root.activeWs = Math.max(0, Number(res.activeWs) || 0)
         root.activeWin = String(res.activeWin || "").slice(0, 32)
-        if (res.computerUse !== undefined) root.computerUse = !!res.computerUse
+        if (res.localGate !== undefined) root.localGate = !!res.localGate
+        else if (res.computerUse !== undefined) root.localGate = !!res.computerUse
         if (res.mcpState && res.mcpState !== "unchecked") {
           root.mcpState = String(res.mcpState).slice(0, 24)
           root.mcpReady = res.mcpState === "enabled"
@@ -340,7 +487,11 @@ BarWidget {
         if (res.cuStack) root.cuStack = String(res.cuStack).slice(0, 64)
         if (res.lastLayer !== undefined) root.lastLayer = String(res.lastLayer || "").slice(0, 16)
         if (res.lastAction !== undefined) root.lastAction = String(res.lastAction || "").slice(0, 56)
-        if (res.remote && res.remote !== "unknown") root.remoteState = String(res.remote).slice(0, 24)
+        if (res.remote && res.remote !== "unchecked") {
+          root.remoteState = String(res.remote).slice(0, 24)
+          if (res.remote !== "unknown") root.remoteError = ""
+          else if (res.remoteError) root.remoteError = root.plainText(res.remoteError)
+        }
         if (res.mode === "full" || res.mode === "auto" || res.mode === "plan") root.autonomyMode = res.mode
         if (!res.alive) {
           if (root.voicePhase === "live" || root.voicePhase === "ended") {
@@ -376,13 +527,17 @@ BarWidget {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        remoteWatchdog.stop()
         const res = root.parseLastJson(text)
         if (res && res.ok && res.remote) {
+          root.remoteError = ""
           root.remoteState = String(res.remote).slice(0, 24)
           root.pollStatus(false)
-        } else if (res && res.error) {
-          root.voiceError = root.plainText(res.error)
-          root.voicePhase = "error"
+        } else {
+          if (res && res.remote) root.remoteState = String(res.remote).slice(0, 24)
+          root.remoteError = (res && res.error)
+            ? root.plainText(res.error)
+            : strings.t("remote.errorToggle")
         }
       }
     }
@@ -391,14 +546,42 @@ BarWidget {
   IpcHandler {
     target: root.moduleName
 
-    function toggle(): string { root.togglePopup(); return "ok" }
-    function open(): string { root.openPopup(); return "ok" }
-    function toggleVoice(): string { root.toggleVoice(); return "ok" }
+    function toggle(): string {
+      if (root.sessionLocked) return "locked"
+      root.togglePopup()
+      return "ok"
+    }
+    function open(): string {
+      if (root.sessionLocked) return "locked"
+      root.openPopup()
+      return "ok"
+    }
+    function toggleVoice(): string {
+      if (root.sessionLocked) return "locked"
+      root.toggleVoice()
+      return "ok"
+    }
     function mute(): string { root.muteVoice(); return "ok" }
-    function toggleComputerUse(): string { root.toggleComputerUse(); return "ok" }
-    function focusGui(): string { root.focusGui(); return "ok" }
-    function newCli(): string { root.launchNewCli(); return "ok" }
-    function toggleRemote(): string { root.toggleRemote(); return "ok" }
+    function toggleComputerUse(): string {
+      if (root.sessionLocked) return "locked"
+      root.toggleComputerUse()
+      return "ok"
+    }
+    function focusGui(): string {
+      if (root.sessionLocked) return "locked"
+      root.focusGui()
+      return "ok"
+    }
+    function newCli(): string {
+      if (root.sessionLocked) return "locked"
+      root.launchNewCli()
+      return "ok"
+    }
+    function toggleRemote(): string {
+      if (root.sessionLocked) return "locked"
+      root.toggleRemote()
+      return "ok"
+    }
   }
 
   WidgetButton {
@@ -414,6 +597,7 @@ BarWidget {
     tooltipText: root.barTooltipText()
 
     onPressed: function(mouseButton) {
+      if (root.sessionLocked) return
       if (mouseButton === Qt.RightButton) {
         root.toggleVoice()
       } else if (mouseButton === Qt.MiddleButton) {
@@ -657,7 +841,29 @@ BarWidget {
           }
 
           Text {
-            visible: root.voicePhase === "error" && root.voiceError !== ""
+            visible: root.isLive
+            textFormat: Text.PlainText
+            width: parent.width
+            wrapMode: Text.Wrap
+            text: root.voiceMuted ? strings.t("voice.micMutedHint") : strings.t("voice.micActiveHint")
+            color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.58)
+            font.family: root.uiFont
+            font.pixelSize: Style.font.caption
+          }
+
+          Text {
+            visible: root.voiceNotice !== ""
+            textFormat: Text.PlainText
+            width: parent.width
+            wrapMode: Text.Wrap
+            text: root.voiceNotice
+            color: Commons.Color.accent
+            font.family: root.uiFont
+            font.pixelSize: Style.font.caption
+          }
+
+          Text {
+            visible: root.voiceError !== ""
             textFormat: Text.PlainText
             width: parent.width
             wrapMode: Text.Wrap
@@ -731,13 +937,13 @@ BarWidget {
         width: parent.width
         implicitHeight: cuCol.implicitHeight + Style.space(18)
         radius: Style.cornerRadius
-        color: root.computerUse
+        color: root.localGate
           ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.12)
           : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.04)
         borderSpec: Border.flat(
-          root.cuError !== "" || root.mcpState === "unknown"
+          root.cuError !== "" || root.hasRegistrationWarning
             ? Commons.Color.urgent
-            : (root.computerUse
+            : (root.localGate
                 ? Commons.Color.accent
                 : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.16)),
           1
@@ -765,12 +971,12 @@ BarWidget {
                 textFormat: Text.PlainText
                 width: parent.width
                 elide: Text.ElideRight
-                text: root.mcpState === "unknown"
-                  ? strings.t("cu.titleUnknown")
-                  : (root.computerUse ? strings.t("cu.titleOn") : strings.t("cu.titleOff"))
-                color: root.mcpState === "unknown"
+                text: root.hasRegistrationWarning
+                  ? (root.localGate ? strings.t("cu.titleOn") : strings.t("cu.titleGateOffWarn"))
+                  : (root.localGate ? strings.t("cu.titleOn") : strings.t("cu.titleOff"))
+                color: root.hasRegistrationWarning
                   ? Commons.Color.urgent
-                  : (root.computerUse ? Commons.Color.accent : Commons.Color.popups.text)
+                  : (root.localGate ? Commons.Color.accent : Commons.Color.popups.text)
                 font.family: root.uiFont
                 font.pixelSize: Style.font.caption
                 font.bold: true
@@ -780,12 +986,8 @@ BarWidget {
                 textFormat: Text.PlainText
                 width: parent.width
                 elide: Text.ElideRight
-                text: root.mcpState === "unknown"
-                  ? (root.mcpError !== "" ? root.mcpError : strings.t("cu.hintUnknown"))
-                  : (root.computerUse
-                      ? strings.t("cu.modelLine").arg(root.optimalModel)
-                      : strings.t("cu.hintOff"))
-                color: root.mcpState === "unknown"
+                text: root.cuStateLine()
+                color: root.hasRegistrationWarning
                   ? Commons.Color.urgent
                   : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.72)
                 font.family: root.uiFont
@@ -798,18 +1000,18 @@ BarWidget {
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
               bordered: true
-              selected: root.computerUse
+              selected: root.localGate
               foreground: Commons.Color.popups.text
-              accent: root.computerUse ? Commons.Color.accent : Commons.Color.urgent
+              accent: root.localGate ? Commons.Color.accent : Commons.Color.urgent
               iconText: "\u{F140B}"
-              text: root.computerUse ? strings.t("cu.btnOn") : strings.t("cu.btnOff")
+              text: root.localGate ? strings.t("cu.btnOn") : strings.t("cu.btnOff")
               tooltipText: strings.t("cu.tooltip")
               onClicked: root.toggleComputerUse()
             }
           }
 
           Text {
-            visible: root.computerUse
+            visible: root.localGate
             textFormat: Text.PlainText
             width: parent.width
             wrapMode: Text.Wrap
@@ -831,11 +1033,11 @@ BarWidget {
           }
 
           Text {
-            visible: root.cuError !== ""
+            visible: root.cuError !== "" || (root.mcpState === "unknown" && root.mcpError !== "")
             textFormat: Text.PlainText
             width: parent.width
             wrapMode: Text.Wrap
-            text: root.cuError
+            text: root.cuError !== "" ? root.cuError : root.mcpError
             color: Commons.Color.urgent
             font.family: root.uiFont
             font.pixelSize: Style.font.caption
@@ -922,50 +1124,76 @@ BarWidget {
         }
       }
 
-      Item {
+      Column {
         width: parent.width
-        implicitHeight: Math.max(remoteLabelCol.implicitHeight, remoteToggleBtn.implicitHeight)
+        spacing: Style.space(4)
 
-        Column {
-          id: remoteLabelCol
-          anchors.left: parent.left
-          anchors.verticalCenter: parent.verticalCenter
-          spacing: Style.space(1)
+        Item {
+          width: parent.width
+          implicitHeight: Math.max(remoteLabelCol.implicitHeight, remoteToggleBtn.implicitHeight)
 
-          Text {
-            textFormat: Text.PlainText
-            text: strings.t("remote.title")
-            color: Commons.Color.popups.text
-            font.family: root.uiFont
-            font.pixelSize: Style.font.caption
-            font.bold: true
+          Column {
+            id: remoteLabelCol
+            anchors.left: parent.left
+            anchors.right: remoteToggleBtn.left
+            anchors.rightMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(1)
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              elide: Text.ElideRight
+              text: strings.t("remote.title")
+              color: Commons.Color.popups.text
+              font.family: root.uiFont
+              font.pixelSize: Style.font.caption
+              font.bold: true
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              elide: Text.ElideRight
+              text: root.remoteState === "running"
+                ? strings.t("remote.descOn")
+                : (root.remoteState === "unknown"
+                    ? strings.t("remote.descUnknown")
+                    : strings.t("remote.descOff"))
+              color: root.remoteState === "unknown"
+                ? Commons.Color.urgent
+                : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.58)
+              font.family: root.uiFont
+              font.pixelSize: Style.font.caption
+            }
           }
 
-          Text {
-            textFormat: Text.PlainText
+          Button {
+            id: remoteToggleBtn
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            bordered: true
+            selected: root.remoteState === "running"
+            foreground: Commons.Color.popups.text
+            accent: Commons.Color.accent
+            iconText: "\u{F011C}"
             text: root.remoteState === "running"
-              ? strings.t("remote.descOn")
-              : strings.t("remote.descOff")
-            color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.58)
-            font.family: root.uiFont
-            font.pixelSize: Style.font.caption
+              ? strings.t("remote.btnOn")
+              : strings.t("remote.btnOff")
+            tooltipText: strings.t("tooltip.remote")
+            onClicked: root.toggleRemote()
           }
         }
 
-        Button {
-          id: remoteToggleBtn
-          anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
-          bordered: true
-          selected: root.remoteState === "running"
-          foreground: Commons.Color.popups.text
-          accent: Commons.Color.accent
-          iconText: "\u{F011C}"
-          text: root.remoteState === "running"
-            ? strings.t("remote.btnOn")
-            : strings.t("remote.btnOff")
-          tooltipText: strings.t("tooltip.remote")
-          onClicked: root.toggleRemote()
+        Text {
+          visible: root.remoteError !== ""
+          textFormat: Text.PlainText
+          width: parent.width
+          wrapMode: Text.Wrap
+          text: root.remoteError
+          color: Commons.Color.urgent
+          font.family: root.uiFont
+          font.pixelSize: Style.font.caption
         }
       }
 
