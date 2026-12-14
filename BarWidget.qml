@@ -23,6 +23,8 @@ BarWidget {
   property string autonomyMode: String(root.setting("autonomyMode", "auto"))
   property bool computerUse: false
   property bool mcpReady: false
+  property string mcpState: "unchecked" // enabled | disabled | absent | unknown | unavailable | unchecked
+  property string mcpError: ""
   property string cuError: ""
   property string cuNotice: ""
   property string optimalModel: "Orchestrator (Neon)"
@@ -137,7 +139,7 @@ BarWidget {
     if (cuProcess.running) return
     cuError = ""
     cuNotice = ""
-    if (next !== "full" && (computerUse || mcpReady)) {
+    if (next !== "full" && (computerUse || mcpReady || mcpState === "unknown" || mcpState === "enabled")) {
       cuProcess.command = ["bash", scriptPath, "set-mode", next]
       cuProcess.running = true
       return
@@ -286,6 +288,8 @@ BarWidget {
           root.cuError = ""
           root.computerUse = !!res.computerUse
           root.mcpReady = !!res.mcpReady
+          if (res.mcpState) root.mcpState = String(res.mcpState).slice(0, 24)
+          root.mcpError = ""
           if (res.mode === "full" || res.mode === "auto" || res.mode === "plan") root.autonomyMode = res.mode
           if (res.optimalModel) root.optimalModel = String(res.optimalModel).slice(0, 40)
           if (res.cuStack) root.cuStack = String(res.cuStack).slice(0, 64)
@@ -300,6 +304,7 @@ BarWidget {
         } else {
           if (res && res.computerUse !== undefined) root.computerUse = !!res.computerUse
           if (res && res.mcpReady !== undefined) root.mcpReady = !!res.mcpReady
+          if (res && res.mcpState) root.mcpState = String(res.mcpState).slice(0, 24)
           if (res && (res.mode === "full" || res.mode === "auto" || res.mode === "plan")) root.autonomyMode = res.mode
           root.cuNotice = ""
           root.cuError = (res && res.error)
@@ -326,7 +331,11 @@ BarWidget {
         root.activeWs = Math.max(0, Number(res.activeWs) || 0)
         root.activeWin = String(res.activeWin || "").slice(0, 32)
         if (res.computerUse !== undefined) root.computerUse = !!res.computerUse
-        if (res.mcpReady !== undefined && res.remote !== "unknown") root.mcpReady = !!res.mcpReady
+        if (res.mcpState && res.mcpState !== "unchecked") {
+          root.mcpState = String(res.mcpState).slice(0, 24)
+          root.mcpReady = res.mcpState === "enabled"
+          root.mcpError = res.mcpError ? root.plainText(res.mcpError) : ""
+        }
         if (res.optimalModel) root.optimalModel = String(res.optimalModel).slice(0, 40)
         if (res.cuStack) root.cuStack = String(res.cuStack).slice(0, 64)
         if (res.lastLayer !== undefined) root.lastLayer = String(res.lastLayer || "").slice(0, 16)
@@ -726,7 +735,7 @@ BarWidget {
           ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.12)
           : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.04)
         borderSpec: Border.flat(
-          root.cuError !== ""
+          root.cuError !== "" || root.mcpState === "unknown"
             ? Commons.Color.urgent
             : (root.computerUse
                 ? Commons.Color.accent
@@ -756,8 +765,12 @@ BarWidget {
                 textFormat: Text.PlainText
                 width: parent.width
                 elide: Text.ElideRight
-                text: root.computerUse ? strings.t("cu.titleOn") : strings.t("cu.titleOff")
-                color: root.computerUse ? Commons.Color.accent : Commons.Color.popups.text
+                text: root.mcpState === "unknown"
+                  ? strings.t("cu.titleUnknown")
+                  : (root.computerUse ? strings.t("cu.titleOn") : strings.t("cu.titleOff"))
+                color: root.mcpState === "unknown"
+                  ? Commons.Color.urgent
+                  : (root.computerUse ? Commons.Color.accent : Commons.Color.popups.text)
                 font.family: root.uiFont
                 font.pixelSize: Style.font.caption
                 font.bold: true
@@ -767,10 +780,14 @@ BarWidget {
                 textFormat: Text.PlainText
                 width: parent.width
                 elide: Text.ElideRight
-                text: root.computerUse
-                  ? strings.t("cu.modelLine").arg(root.optimalModel)
-                  : strings.t("cu.hintOff")
-                color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.72)
+                text: root.mcpState === "unknown"
+                  ? (root.mcpError !== "" ? root.mcpError : strings.t("cu.hintUnknown"))
+                  : (root.computerUse
+                      ? strings.t("cu.modelLine").arg(root.optimalModel)
+                      : strings.t("cu.hintOff"))
+                color: root.mcpState === "unknown"
+                  ? Commons.Color.urgent
+                  : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.72)
                 font.family: root.uiFont
                 font.pixelSize: Style.font.caption
               }

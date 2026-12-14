@@ -148,10 +148,10 @@ Contributions for additional locales are welcome!
 
 - **Zero background network calls or telemetry** — the plugin only talks to your local `agy` CLI, `tmux`, and `hyprctl`.
 - **No elevated privileges required** — runs strictly as your user inside `omarchy-shell`, storing only the selected autonomy mode (`auto` / `full` / `plan`) in an owner-only `$XDG_RUNTIME_DIR/antigravity-live` folder.
-- **Explicit autonomy opt-in & verified revocation** — defaults to `auto` mode. Enabling or disabling **Optimal Computer Use** verifies `agy mcp enable` / `agy mcp disable` against `agy mcp list` before updating UI state, and surfaces any failure directly inside the panel rather than reporting success.
+- **Explicit autonomy opt-in & fail-closed verification** — defaults to `auto` mode. Enabling or disabling **Optimal Computer Use** verifies `agy mcp enable` / `agy mcp disable` against `agy mcp list` before updating UI state. If `agy mcp list` fails or returns unrecognized output, the plugin reports an **`unknown`** registration state (never treating a failed query as absent or disabled) and surfaces the error directly in the panel.
 - **Effect of disabling on already-running sessions:**
-  - **Desktop MCP tools (`scripts/desktop-mcp.py`):** Revoked **immediately** across all sessions—including already-running CLI, App, and IDE sessions—via both `agy mcp disable` and a per-call runtime kill-switch in `desktop-mcp.py`.
-  - **CLI process flags (`--dangerously-skip-permissions` / `--model`):** Process-level CLI flags persist for the lifetime of an already-started `agy` process; the panel explicitly notifies you to end and restart any active live call to drop CLI auto-approve flags.
+  - **Desktop MCP tools (`scripts/desktop-mcp.py`):** Once `agy mcp disable` succeeds and `agy mcp list` confirms the registration is `disabled` or `absent`, the runtime state file is switched to `off`. In **sessions running the updated `scripts/desktop-mcp.py` helper**, any **new desktop tool request that has not yet started** is rejected immediately by the per-call runtime check. Already-in-flight tool calls and sessions started with an older helper binary are not interrupted mid-call; restart existing sessions to ensure full isolation.
+  - **CLI process flags (`--dangerously-skip-permissions` / `--model`):** Process-level CLI flags persist for the lifetime of an already-started `agy` process; the panel notifies you to end and restart any active live call to drop CLI auto-approve flags.
 - **Safe QML rendering** — all dynamic text uses `Text.PlainText` and tooltip sanitization.
 
 ---

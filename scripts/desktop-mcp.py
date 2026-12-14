@@ -14,7 +14,7 @@ import sys
 import time
 
 SERVER_NAME = "antigravity-live-desktop"
-SERVER_VERSION = "1.2.1"
+SERVER_VERSION = "1.2.2"
 STATE_DIR = os.path.join(
     os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache"),
     "antigravity-live",
