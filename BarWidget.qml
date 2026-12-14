@@ -13,12 +13,14 @@ BarWidget {
 
   // Live voice, CLI, local desktop gate, external MCP registration, Hyprland, and App state
   property bool popupOpen: false
+  readonly property bool opened: popupOpen
   property string voicePhase: "idle" // idle | connecting | live | ended | error
   property string voiceElapsed: "00:00"
   property string voiceActivity: ""
   property string cliAction: ""
   property bool voiceMuted: false
   property bool voiceAttached: false
+  property bool voiceStopping: false
   property string voiceError: ""
   property string voiceNotice: ""
   property string autonomyMode: String(root.setting("autonomyMode", "auto"))
@@ -38,17 +40,33 @@ BarWidget {
   property bool guiFocused: false
   property int activeWs: 0
   property string activeWin: ""
-  property string lastLayer: ""
-  property string lastAction: ""
 
-  readonly property string scriptPath: Qt.resolvedUrl("scripts/antigravity-live.sh").toString().replace(/^file:\/\//, "")
+  // Monotonic tokens & state guards to eliminate stale/aborted process races
+  property int startToken: 0
+  property int hangupToken: 0
+  property int cuToken: 0
+  property int remoteToken: 0
+  property int muteToken: 0
+  property int dismissToken: 0
+  property int statusEpoch: 0
+  property int statusInFlightEpoch: 0
+  property bool pendingStatusRefresh: false
+  property bool pendingStatusFull: false
+  property bool initialPollDone: false
+  property bool wasHostedOnLiveBar: false
+  property string lastHangupReason: ""
+
+  readonly property string scriptPath: decodeURIComponent(Qt.resolvedUrl("scripts/antigravity-live.sh").toString().replace(/^file:\/\//, ""))
   readonly property string workspaceDir: String(root.setting("workspaceDir", ""))
   readonly property int pollMs: Math.max(500, Math.min(5000, Number(root.setting("pollIntervalMs", 1500)) || 1500))
   readonly property bool isLive: voicePhase === "live"
   readonly property bool isConnecting: voicePhase === "connecting"
   readonly property bool isActiveCall: isLive || isConnecting
+  readonly property bool hostedOnLiveBar: !!bar && typeof bar.moduleWidgets === "function" && moduleName !== "preview"
   readonly property bool sessionLocked: bar ? !!bar.sessionLocked : false
-  readonly property bool hasRegistrationWarning: mcpState === "unknown" || (!localGate && mcpState === "enabled")
+  readonly property bool hasRegistrationWarning: mcpState === "unknown"
+    || (!localGate && mcpState === "enabled")
+    || (localGate && mcpState !== "enabled" && mcpState !== "unchecked")
   readonly property color barFg: bar ? bar.barForeground : Commons.Color.foreground
   readonly property color barUrgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property string uiFont: bar && bar.fontFamily ? bar.fontFamily : Style.font.family
@@ -59,7 +77,7 @@ BarWidget {
   }
 
   function plainText(value) {
-    return String(value || "").replace(/[<>]/g, "").slice(0, 220)
+    return String(value || "").replace(/[\u0000-\u001f\u007f<>]/g, " ").replace(/\s+/g, " ").trim().slice(0, 220)
   }
 
   function parseLastJson(raw) {
@@ -68,25 +86,58 @@ BarWidget {
       const line = lines[i].trim()
       if (!line) continue
       try {
-        return JSON.parse(line)
+        const parsed = JSON.parse(line)
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed
       } catch (e) {
-        return null
+        continue
       }
     }
     return null
   }
 
-  function close() { popupOpen = false }
+  function isLeaderInstance() {
+    if (!bar || typeof bar.moduleWidgets !== "function") return true
+    const peers = bar.moduleWidgets(moduleName) || []
+    for (let i = 0; i < peers.length; i++) {
+      if (peers[i]) return peers[i] === root
+    }
+    return true
+  }
 
-  function openPopup() {
+  function refreshState() {
+    pollStatus(popupOpen)
+  }
+
+  function notifyPeers() {
+    if (bar && typeof bar.moduleWidgets === "function") {
+      const peers = bar.moduleWidgets(moduleName) || []
+      for (let i = 0; i < peers.length; i++) {
+        if (peers[i] && peers[i] !== root && typeof peers[i].refreshState === "function") {
+          peers[i].refreshState()
+        }
+      }
+    }
+  }
+
+  function bumpMutationEpoch() {
+    statusEpoch += 1
+  }
+
+  function open() {
     if (sessionLocked) return
     popupOpen = true
     pollStatus(true)
   }
 
+  function close() {
+    popupOpen = false
+  }
+
+  function openPopup() { open() }
+
   function togglePopup() {
     if (popupOpen) close()
-    else openPopup()
+    else open()
   }
 
   function runDetached(args) {
@@ -95,12 +146,20 @@ BarWidget {
     Quickshell.execDetached(argv)
   }
 
+  function abortInFlightStart() {
+    startToken += 1
+    startWatchdog.stop()
+    if (startProcess.running) startProcess.running = false
+  }
+
   function startVoice(resumeExisting) {
     if (sessionLocked) {
       voiceError = strings.t("voice.blockedLocked")
       voicePhase = "error"
       return
     }
+    if (startProcess.running || hangupProcess.running || voiceStopping) return
+    bumpMutationEpoch()
     voiceError = ""
     voiceNotice = ""
     voiceElapsed = "00:00"
@@ -108,27 +167,48 @@ BarWidget {
     cliAction = strings.t("status.connecting")
     voiceMuted = false
     voicePhase = "connecting"
+    startToken += 1
+    startProcess.token = startToken
     startProcess.command = ["bash", scriptPath, resumeExisting ? "resume" : "start", autonomyMode, workspaceDir]
     startProcess.running = true
     startWatchdog.restart()
   }
 
   function toggleVoice() {
-    if (isActiveCall) hangupVoice("user")
-    else startVoice(voicePhase === "ended")
+    if (sessionLocked) return
+    if (voiceStopping || hangupProcess.running) return
+    if (isConnecting) {
+      hangupVoice("start-cancelled")
+    } else if (isLive) {
+      hangupVoice("user")
+    } else {
+      startVoice(voicePhase === "ended")
+    }
   }
 
   function muteVoice() {
-    if (!isLive) return
-    runDetached(["mute"])
-    voiceMuted = !voiceMuted
-    pollStatus(false)
+    if (sessionLocked || !isLive || voiceStopping || muteProcess.running) return
+    bumpMutationEpoch()
+    muteToken += 1
+    muteProcess.token = muteToken
+    muteProcess.command = ["bash", scriptPath, "mute"]
+    muteProcess.running = true
+    muteWatchdog.restart()
   }
 
+  // Always queries/cleans the actual managed tmux session (never skips based
+  // on cached voicePhase). Safety reasons preempt an active hangup only if
+  // needed, and normal double-clicks are debounced via voiceStopping.
   function hangupVoice(reason) {
-    startWatchdog.stop()
-    if (startProcess.running) startProcess.running = false
     const why = String(reason || "user")
+    const isSafety = (why === "screen-lock" || why === "start-timeout" || why === "start-cancelled" || why === "widget-unloaded")
+    abortInFlightStart()
+    if (hangupProcess.running && !isSafety) return
+    bumpMutationEpoch()
+    voiceStopping = true
+    lastHangupReason = why
+    hangupToken += 1
+    hangupProcess.token = hangupToken
     if (hangupProcess.running) hangupProcess.running = false
     hangupProcess.command = ["bash", scriptPath, "hangup", why]
     hangupProcess.running = true
@@ -136,37 +216,35 @@ BarWidget {
   }
 
   function dismissVoice() {
-    runDetached(["dismiss"])
-    voicePhase = "idle"
-    voiceError = ""
-    voiceNotice = ""
-    voiceActivity = ""
-    cliAction = ""
-    voiceMuted = false
-    voiceElapsed = "00:00"
+    if (sessionLocked || dismissProcess.running || hangupProcess.running || voiceStopping) return
+    bumpMutationEpoch()
+    dismissToken += 1
+    dismissProcess.token = dismissToken
+    dismissProcess.command = ["bash", scriptPath, "dismiss"]
+    dismissProcess.running = true
+    dismissWatchdog.restart()
   }
 
   function selectMode(mode) {
+    if (sessionLocked || cuProcess.running) return
     const next = (mode === "full" || mode === "plan") ? mode : "auto"
-    if (cuProcess.running) return
+    bumpMutationEpoch()
     cuError = ""
     cuNotice = ""
-    if (next !== "full" && (localGate || mcpReady || mcpState === "unknown" || mcpState === "enabled")) {
-      cuProcess.command = ["bash", scriptPath, "set-mode", next]
-      cuProcess.running = true
-      cuWatchdog.restart()
-      return
-    }
-    autonomyMode = next
-    lastLayer = "VOICE+CLI"
-    lastAction = strings.t("event.modeChanged").arg(modeBadgeLabel())
-    runDetached(["set-mode", next])
+    cuToken += 1
+    cuProcess.token = cuToken
+    cuProcess.command = ["bash", scriptPath, "set-mode", next]
+    cuProcess.running = true
+    cuWatchdog.restart()
   }
 
   function toggleComputerUse() {
-    if (cuProcess.running) return
+    if (sessionLocked || cuProcess.running) return
+    bumpMutationEpoch()
     cuError = ""
     cuNotice = ""
+    cuToken += 1
+    cuProcess.token = cuToken
     cuProcess.command = ["bash", scriptPath, "set-computer-use", "toggle"]
     cuProcess.running = true
     cuWatchdog.restart()
@@ -191,15 +269,23 @@ BarWidget {
   }
 
   function toggleRemote() {
-    if (remoteProcess.running) return
+    if (sessionLocked || remoteProcess.running) return
+    bumpMutationEpoch()
     remoteError = ""
+    remoteToken += 1
+    remoteProcess.token = remoteToken
     remoteProcess.command = ["bash", scriptPath, "remote-toggle"]
     remoteProcess.running = true
     remoteWatchdog.restart()
   }
 
   function pollStatus(includeFull) {
-    if (statusProcess.running) return
+    if (statusProcess.running) {
+      pendingStatusRefresh = true
+      if (includeFull) pendingStatusFull = true
+      return
+    }
+    statusInFlightEpoch = statusEpoch
     statusProcess.command = includeFull
       ? ["bash", scriptPath, "status", "--full"]
       : ["bash", scriptPath, "status"]
@@ -217,6 +303,7 @@ BarWidget {
   }
 
   function barTooltipText() {
+    if (voiceStopping) return strings.t("tooltip.stopping")
     if (isLive) {
       const stateText = voiceMuted
         ? strings.t("tooltip.muted")
@@ -224,6 +311,8 @@ BarWidget {
       return strings.t("tooltip.live").arg(plainText(voiceElapsed)).arg(stateText)
     }
     if (isConnecting) return strings.t("tooltip.connecting")
+    if (voiceError !== "") return strings.t("tooltip.error").arg(plainText(voiceError))
+    if (hasRegistrationWarning) return strings.t("tooltip.cuWarn")
     return strings.t("tooltip.idle")
   }
 
@@ -235,12 +324,14 @@ BarWidget {
   }
 
   function cliStatusSummary() {
+    if (voiceStopping) return strings.t("layer.cli.stopping")
     if (isLive) {
       if (voiceMuted) return strings.t("layer.cli.muted")
       if (cliAction !== "" && cliAction !== voiceActivity) return cliAction
       return voiceActivity !== "" ? voiceActivity : strings.t("tooltip.listening")
     }
     if (isConnecting) return strings.t("status.connecting")
+    if (voicePhase === "error") return strings.t("layer.cli.error")
     if (voicePhase === "ended") return strings.t("layer.cli.paused")
     return strings.t("layer.cli.idle")
   }
@@ -272,23 +363,51 @@ BarWidget {
     return localGate ? strings.t("cu.modelLine").arg(optimalModel) : strings.t("cu.hintOff")
   }
 
-  // Enforce microphone capture policy on desktop lock: stop live mic capture
-  // immediately and close the popup so audio never captures on a locked screen.
+  // Defer initial poll until bar/settings are injected so sessionLocked and
+  // shell.json autonomyMode defaults are already populated.
+  onBarChanged: {
+    if (hostedOnLiveBar) wasHostedOnLiveBar = true
+    if (bar && !initialPollDone) {
+      initialPollDone = true
+      if (sessionLocked) {
+        if (isLeaderInstance()) hangupVoice("screen-lock")
+      } else {
+        pollStatus(true)
+      }
+    }
+  }
+
+  // Safety-triggered cleanup on desktop lock: always check and clean the actual
+  // managed session (regardless of cached voicePhase), coordinated via leader.
   onSessionLockedChanged: {
     if (sessionLocked) {
       close()
-      if (isActiveCall) {
+      abortInFlightStart()
+      if (isLeaderInstance()) {
         hangupVoice("screen-lock")
       }
     }
   }
 
-  Component.onCompleted: pollStatus(true)
+  Component.onCompleted: {
+    if (hostedOnLiveBar) wasHostedOnLiveBar = true
+    if (bar && !initialPollDone) {
+      initialPollDone = true
+      if (sessionLocked) {
+        if (isLeaderInstance()) hangupVoice("screen-lock")
+      } else {
+        pollStatus(true)
+      }
+    }
+  }
 
-  // Enforce microphone capture policy on widget disable / removal / unload:
-  // when the last mounted instance of this widget is destroyed, stop live
-  // voice capture so no hidden background mic session survives without UI.
+  // Safety-triggered cleanup on widget disable / removal / unload: when the
+  // last mounted live-bar instance is destroyed, unconditionally ask the
+  // controller to check and stop any actual managed session (never gated on
+  // cached phase, and skipped for offscreen preview harnesses where bar is null).
   Component.onDestruction: {
+    abortInFlightStart()
+    if (!wasHostedOnLiveBar) return
     let otherInstances = 0
     if (bar && typeof bar.moduleWidgets === "function") {
       const peers = bar.moduleWidgets(moduleName) || []
@@ -296,39 +415,45 @@ BarWidget {
         if (peers[i] && peers[i] !== root) otherInstances++
       }
     }
-    if (otherInstances === 0 && isActiveCall) {
+    if (otherInstances === 0) {
       Quickshell.execDetached(["bash", scriptPath, "hangup", "widget-unloaded"])
     }
   }
 
+  // Lightweight status polling only while popup is open, call is active, or
+  // an error/stopping state requires verification. Heavy --full checks run on
+  // popup open and explicit mutations, not every fast tick.
   Timer {
     id: statusTimer
     interval: root.pollMs
     repeat: true
-    running: !root.sessionLocked && (root.popupOpen || root.voicePhase === "live" || root.voicePhase === "ended")
-    onTriggered: root.pollStatus(root.popupOpen)
+    running: !root.sessionLocked && (root.popupOpen || root.voicePhase === "live" || root.voicePhase === "connecting" || root.voiceStopping || root.voiceError !== "")
+    onTriggered: root.pollStatus(false)
   }
 
-  // Watchdogs ensure no stalled external command can ever lock widget buttons.
+  // Watchdogs sized strictly above antigravity-live.sh bounded worst-case runs.
   Timer {
     id: cuWatchdog
-    interval: 15000
+    interval: 24000
     repeat: false
     onTriggered: {
       if (cuProcess.running) {
+        root.cuToken += 1
         cuProcess.running = false
         root.mcpState = "unknown"
         root.cuError = strings.t("cu.errorTimeout")
+        root.pollStatus(false)
       }
     }
   }
 
   Timer {
     id: remoteWatchdog
-    interval: 12000
+    interval: 20000
     repeat: false
     onTriggered: {
       if (remoteProcess.running) {
+        root.remoteToken += 1
         remoteProcess.running = false
         root.remoteState = "unknown"
         root.remoteError = strings.t("remote.errorTimeout")
@@ -338,33 +463,153 @@ BarWidget {
 
   Timer {
     id: statusWatchdog
-    interval: 10000
+    interval: 16000
     repeat: false
     onTriggered: {
-      if (statusProcess.running) statusProcess.running = false
+      if (statusProcess.running) {
+        root.statusEpoch += 1
+        statusProcess.running = false
+      }
     }
   }
 
+  // Startup timeout triggers verified cleanup of any detached session before
+  // leaving connecting state.
   Timer {
     id: startWatchdog
-    interval: 25000
+    interval: 24000
     repeat: false
     onTriggered: {
       if (startProcess.running) {
-        startProcess.running = false
-        root.voiceError = strings.t("error.startTimeout")
-        root.voicePhase = "error"
+        root.hangupVoice("start-timeout")
       }
     }
   }
 
   Timer {
     id: hangupWatchdog
-    interval: 8000
+    interval: 14000
     repeat: false
     onTriggered: {
       if (hangupProcess.running) {
+        root.hangupToken += 1
         hangupProcess.running = false
+        root.voiceStopping = false
+        root.voiceError = strings.t("voice.stopUnverified")
+        root.pollStatus(false)
+      }
+    }
+  }
+
+  Timer {
+    id: muteWatchdog
+    interval: 8000
+    repeat: false
+    onTriggered: {
+      if (muteProcess.running) {
+        root.muteToken += 1
+        muteProcess.running = false
+        root.pollStatus(false)
+      }
+    }
+  }
+
+  Timer {
+    id: dismissWatchdog
+    interval: 8000
+    repeat: false
+    onTriggered: {
+      if (dismissProcess.running) {
+        root.dismissToken += 1
+        dismissProcess.running = false
+        root.pollStatus(false)
+      }
+    }
+  }
+
+  Process {
+    id: startProcess
+    property int token: 0
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        startWatchdog.stop()
+        if (startProcess.token !== root.startToken) return
+        if (root.sessionLocked) {
+          root.hangupVoice("screen-lock")
+          return
+        }
+        const res = root.parseLastJson(text)
+        if (res && res.ok) {
+          root.voicePhase = "live"
+          root.voiceError = ""
+          root.voiceNotice = ""
+          root.voiceElapsed = root.plainText(res.elapsed || "00:00").slice(0, 16)
+          root.voiceActivity = root.plainText(res.activity || "listening").slice(0, 48)
+          root.cliAction = root.voiceActivity
+          root.voiceMuted = !!res.muted
+          root.notifyPeers()
+        } else {
+          root.voiceError = (res && res.error)
+            ? root.plainText(res.error)
+            : strings.t("error.startFailed")
+          root.voicePhase = "error"
+          root.pollStatus(false)
+          root.notifyPeers()
+        }
+      }
+    }
+    onExited: function(exitCode) {
+      if (startProcess.token === root.startToken && root.voicePhase === "connecting" && exitCode !== 0 && !root.voiceStopping) {
+        startWatchdog.stop()
+        root.hangupVoice("start-cancelled")
+      }
+    }
+  }
+
+  Process {
+    id: hangupProcess
+    property int token: 0
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        hangupWatchdog.stop()
+        if (hangupProcess.token !== root.hangupToken) return
+        root.voiceStopping = false
+        const res = root.parseLastJson(text)
+        if (res && res.stopped) {
+          const alive = !!res.sessionAlive
+          root.voiceAttached = !!res.attached
+          root.voiceActivity = ""
+          root.cliAction = ""
+          root.voiceMuted = false
+          root.voiceElapsed = "00:00"
+          if (res.reason === "start-timeout") {
+            root.voicePhase = "error"
+            root.voiceError = strings.t("error.startTimeout")
+            root.voiceNotice = ""
+          } else {
+            root.voicePhase = alive ? "ended" : "idle"
+            root.voiceError = ""
+            root.voiceNotice = (res.reason === "screen-lock") ? strings.t("voice.stoppedLock") : ""
+          }
+          root.pollStatus(false)
+          root.notifyPeers()
+        } else {
+          root.voiceError = (res && res.error)
+            ? root.plainText(res.error)
+            : strings.t("voice.stopUnverified")
+          root.pollStatus(false)
+          root.notifyPeers()
+        }
+      }
+    }
+    onExited: function(exitCode) {
+      if (hangupProcess.token === root.hangupToken && root.voiceStopping && exitCode !== 0) {
+        hangupWatchdog.stop()
+        root.voiceStopping = false
         root.voiceError = strings.t("voice.stopUnverified")
         root.pollStatus(false)
       }
@@ -372,23 +617,20 @@ BarWidget {
   }
 
   Process {
-    id: hangupProcess
+    id: muteProcess
+    property int token: 0
     running: false
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        hangupWatchdog.stop()
+        muteWatchdog.stop()
+        if (muteProcess.token !== root.muteToken) return
         const res = root.parseLastJson(text)
-        if (res && res.stopped) {
-          root.voicePhase = "idle"
-          root.voiceError = ""
-          root.voiceActivity = ""
-          root.cliAction = ""
-          root.voiceMuted = false
-          root.voiceElapsed = "00:00"
-          root.voiceNotice = (res.reason === "screen-lock") ? strings.t("voice.stoppedLock") : ""
+        if (res && res.ok) {
+          root.voiceMuted = !!res.muted
+          root.notifyPeers()
         } else {
-          root.voiceError = strings.t("voice.stopUnverified")
+          if (res && res.error) root.voiceError = root.plainText(res.error)
           root.pollStatus(false)
         }
       }
@@ -396,25 +638,30 @@ BarWidget {
   }
 
   Process {
-    id: startProcess
+    id: dismissProcess
+    property int token: 0
     running: false
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        startWatchdog.stop()
-        if (root.voicePhase !== "connecting") return
+        dismissWatchdog.stop()
+        if (dismissProcess.token !== root.dismissToken) return
         const res = root.parseLastJson(text)
-        if (res && res.ok) {
-          root.voicePhase = "live"
-          root.voiceElapsed = String(res.elapsed || "00:00").slice(0, 16)
-          root.voiceActivity = String(res.activity || "listening").slice(0, 48)
-          root.cliAction = root.voiceActivity
-          root.voiceMuted = !!res.muted
+        if (res && res.ok && res.dismissed) {
+          root.voicePhase = "idle"
+          root.voiceError = ""
+          root.voiceNotice = ""
+          root.voiceActivity = ""
+          root.cliAction = ""
+          root.voiceMuted = false
+          root.voiceElapsed = "00:00"
+          root.voiceAttached = !!res.attached
+          root.notifyPeers()
         } else {
           root.voiceError = (res && res.error)
             ? root.plainText(res.error)
-            : strings.t("error.startFailed")
-          root.voicePhase = "error"
+            : strings.t("voice.stopUnverified")
+          root.pollStatus(false)
         }
       }
     }
@@ -422,21 +669,24 @@ BarWidget {
 
   Process {
     id: cuProcess
+    property int token: 0
     running: false
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
         cuWatchdog.stop()
+        if (cuProcess.token !== root.cuToken) return
         const res = root.parseLastJson(text)
         if (res && res.ok) {
           root.cuError = ""
-          root.localGate = res.localGate !== undefined ? !!res.localGate : !!res.computerUse
-          root.mcpReady = !!res.mcpReady
+          if (res.localGate !== undefined) root.localGate = !!res.localGate
+          else if (res.computerUse !== undefined) root.localGate = !!res.computerUse
+          if (res.mcpReady !== undefined) root.mcpReady = !!res.mcpReady
           if (res.mcpState) root.mcpState = String(res.mcpState).slice(0, 24)
           root.mcpError = ""
           if (res.mode === "full" || res.mode === "auto" || res.mode === "plan") root.autonomyMode = res.mode
-          if (res.optimalModel) root.optimalModel = String(res.optimalModel).slice(0, 40)
-          if (res.cuStack) root.cuStack = String(res.cuStack).slice(0, 64)
+          if (res.optimalModel) root.optimalModel = root.plainText(res.optimalModel).slice(0, 40)
+          if (res.cuStack) root.cuStack = root.plainText(res.cuStack).slice(0, 64)
           if (res.runningSession) {
             root.cuNotice = root.localGate
               ? strings.t("cu.noticeEnabledRunning")
@@ -445,17 +695,23 @@ BarWidget {
             root.cuNotice = ""
           }
           root.pollStatus(true)
+          root.notifyPeers()
         } else {
           if (res && res.localGate !== undefined) root.localGate = !!res.localGate
           else if (res && res.computerUse !== undefined) root.localGate = !!res.computerUse
           if (res && res.mcpReady !== undefined) root.mcpReady = !!res.mcpReady
           if (res && res.mcpState) root.mcpState = String(res.mcpState).slice(0, 24)
           if (res && (res.mode === "full" || res.mode === "auto" || res.mode === "plan")) root.autonomyMode = res.mode
-          root.cuNotice = ""
+          if (res && !root.localGate && res.runningSession) {
+            root.cuNotice = strings.t("cu.noticeDisabledRunning")
+          } else {
+            root.cuNotice = ""
+          }
           root.cuError = (res && res.error)
             ? root.plainText(res.error)
             : strings.t("cu.errorToggle")
           root.pollStatus(true)
+          root.notifyPeers()
         }
       }
     }
@@ -468,71 +724,112 @@ BarWidget {
       waitForEnd: true
       onStreamFinished: {
         statusWatchdog.stop()
+        const stale = (root.statusInFlightEpoch !== root.statusEpoch)
+        const needFollowUp = root.pendingStatusRefresh
+        const followUpFull = root.pendingStatusFull
+        root.pendingStatusRefresh = false
+        root.pendingStatusFull = false
+        if (stale) {
+          if (needFollowUp) root.pollStatus(followUpFull)
+          return
+        }
         const res = root.parseLastJson(text)
-        if (!res) return
+        if (!res) {
+          if (needFollowUp) root.pollStatus(followUpFull)
+          return
+        }
         root.hasAgy = res.hasAgy !== false
         root.hasGui = res.hasGui !== false
         root.guiWindows = Math.max(0, Number(res.guiWindows) || 0)
         root.guiFocused = !!res.guiFocused
         root.activeWs = Math.max(0, Number(res.activeWs) || 0)
-        root.activeWin = String(res.activeWin || "").slice(0, 32)
+        root.activeWin = root.plainText(res.activeWin || "").slice(0, 32)
         if (res.localGate !== undefined) root.localGate = !!res.localGate
         else if (res.computerUse !== undefined) root.localGate = !!res.computerUse
         if (res.mcpState && res.mcpState !== "unchecked") {
           root.mcpState = String(res.mcpState).slice(0, 24)
           root.mcpReady = res.mcpState === "enabled"
           root.mcpError = res.mcpError ? root.plainText(res.mcpError) : ""
+          if (!root.hasRegistrationWarning && root.mcpError === "") root.cuError = ""
         }
-        if (res.optimalModel) root.optimalModel = String(res.optimalModel).slice(0, 40)
-        if (res.cuStack) root.cuStack = String(res.cuStack).slice(0, 64)
-        if (res.lastLayer !== undefined) root.lastLayer = String(res.lastLayer || "").slice(0, 16)
-        if (res.lastAction !== undefined) root.lastAction = String(res.lastAction || "").slice(0, 56)
+        if (res.optimalModel) root.optimalModel = root.plainText(res.optimalModel).slice(0, 40)
+        if (res.cuStack) root.cuStack = root.plainText(res.cuStack).slice(0, 64)
         if (res.remote && res.remote !== "unchecked") {
+          const prevRemote = root.remoteState
           root.remoteState = String(res.remote).slice(0, 24)
-          if (res.remote !== "unknown") root.remoteError = ""
-          else if (res.remoteError) root.remoteError = root.plainText(res.remoteError)
+          if (root.remoteState === "unknown" && res.remoteError) {
+            root.remoteError = root.plainText(res.remoteError)
+          } else if (root.remoteState !== prevRemote && (root.remoteState === "running" || root.remoteState === "stopped")) {
+            root.remoteError = ""
+          }
         }
-        if (res.mode === "full" || res.mode === "auto" || res.mode === "plan") root.autonomyMode = res.mode
+        if (res.modeExplicit && (res.mode === "full" || res.mode === "auto" || res.mode === "plan")) {
+          root.autonomyMode = res.mode
+        }
+
+        // Enforce lock policy even if a live/connecting session is discovered on poll
+        if (root.sessionLocked && res.alive && (res.phase === "live" || res.phase === "connecting")) {
+          if (root.isLeaderInstance() && !root.voiceStopping) {
+            root.hangupVoice("screen-lock")
+          }
+          return
+        }
+
         if (!res.alive) {
-          if (root.voicePhase === "live" || root.voicePhase === "ended") {
+          root.voiceAttached = false
+          if (root.voicePhase !== "error" && !startProcess.running) {
             root.voicePhase = "idle"
             root.voiceMuted = false
-            root.voiceAttached = false
             root.voiceElapsed = "00:00"
             root.voiceActivity = ""
             root.cliAction = ""
           }
-          return
+        } else {
+          root.voiceAttached = !!res.attached
+          if (res.phase === "live") {
+            root.voicePhase = "live"
+            if (!root.voiceStopping) root.voiceError = ""
+            root.voiceElapsed = root.plainText(res.elapsed || root.voiceElapsed).slice(0, 16)
+            root.voiceActivity = root.plainText(res.activity || "listening").slice(0, 48)
+            root.cliAction = root.plainText(res.cliAction || root.voiceActivity).slice(0, 52)
+            root.voiceMuted = !!res.muted
+          } else if (res.phase === "connecting") {
+            root.voicePhase = "connecting"
+            root.voiceActivity = strings.t("status.connecting")
+            root.cliAction = strings.t("status.connecting")
+          } else if (res.phase === "ended") {
+            if (root.voicePhase !== "error") {
+              root.voicePhase = "ended"
+              root.voiceMuted = false
+              root.voiceActivity = "ended"
+              root.cliAction = ""
+            }
+          } else if (res.phase === "error") {
+            root.voicePhase = "error"
+            if (root.voiceError === "") root.voiceError = root.plainText(res.cliAction || strings.t("error.startFailed"))
+          }
         }
-        root.voiceAttached = !!res.attached
-        if (res.phase === "live") {
-          root.voicePhase = "live"
-          root.voiceElapsed = String(res.elapsed || root.voiceElapsed).slice(0, 16)
-          root.voiceActivity = String(res.activity || "listening").slice(0, 48)
-          root.cliAction = String(res.cliAction || root.voiceActivity).slice(0, 52)
-          root.voiceMuted = !!res.muted
-        } else if (res.phase === "ended" && root.voicePhase === "live") {
-          root.voicePhase = "ended"
-          root.voiceMuted = false
-          root.voiceActivity = "ended"
-          root.cliAction = ""
-        }
+
+        if (needFollowUp) root.pollStatus(followUpFull)
       }
     }
   }
 
   Process {
     id: remoteProcess
+    property int token: 0
     running: false
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
         remoteWatchdog.stop()
+        if (remoteProcess.token !== root.remoteToken) return
         const res = root.parseLastJson(text)
         if (res && res.ok && res.remote) {
           root.remoteError = ""
           root.remoteState = String(res.remote).slice(0, 24)
           root.pollStatus(false)
+          root.notifyPeers()
         } else {
           if (res && res.remote) root.remoteState = String(res.remote).slice(0, 24)
           root.remoteError = (res && res.error)
@@ -553,7 +850,7 @@ BarWidget {
     }
     function open(): string {
       if (root.sessionLocked) return "locked"
-      root.openPopup()
+      root.open()
       return "ok"
     }
     function toggleVoice(): string {
@@ -561,7 +858,11 @@ BarWidget {
       root.toggleVoice()
       return "ok"
     }
-    function mute(): string { root.muteVoice(); return "ok" }
+    function mute(): string {
+      if (root.sessionLocked) return "locked"
+      root.muteVoice()
+      return "ok"
+    }
     function toggleComputerUse(): string {
       if (root.sessionLocked) return "locked"
       root.toggleComputerUse()
@@ -591,7 +892,7 @@ BarWidget {
     text: root.barLabelText()
     foreground: root.barFg
     activeColor: root.voiceMuted ? Commons.Color.accent : root.barUrgent
-    active: root.isActiveCall
+    active: root.isActiveCall || root.voiceError !== "" || root.hasRegistrationWarning
     dimmed: root.voiceMuted
     centerFigures: !root.isLive || root.vertical
     tooltipText: root.barTooltipText()
@@ -691,9 +992,11 @@ BarWidget {
 
             Text {
               textFormat: Text.PlainText
-              text: root.isLive
-                ? (root.voiceMuted ? strings.t("badge.muted") : strings.t("badge.live") + " " + root.voiceElapsed)
-                : (root.isConnecting ? strings.t("badge.connecting") : root.modeBadgeLabel())
+              text: root.voiceStopping
+                ? strings.t("badge.stopping")
+                : (root.isLive
+                    ? (root.voiceMuted ? strings.t("badge.muted") : strings.t("badge.live") + " " + root.voiceElapsed)
+                    : (root.isConnecting ? strings.t("badge.connecting") : root.modeBadgeLabel()))
               color: Commons.Color.popups.text
               font.family: root.uiFont
               font.pixelSize: Style.font.caption
@@ -710,7 +1013,7 @@ BarWidget {
         radius: Style.cornerRadius
         color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.05)
         borderSpec: Border.flat(
-          root.isLive ? Commons.Color.urgent : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.18),
+          root.isLive || root.voiceError !== "" ? Commons.Color.urgent : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.18),
           1
         )
 
@@ -736,8 +1039,8 @@ BarWidget {
                 height: Style.space(6)
                 radius: width / 2
                 anchors.verticalCenter: parent.verticalCenter
-                color: root.isLive
-                  ? (root.voiceMuted ? Commons.Color.accent : Commons.Color.urgent)
+                color: root.isLive || root.voiceError !== ""
+                  ? (root.voiceMuted && root.voiceError === "" ? Commons.Color.accent : Commons.Color.urgent)
                   : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.35)
               }
 
@@ -761,7 +1064,9 @@ BarWidget {
               horizontalAlignment: Text.AlignRight
               elide: Text.ElideRight
               text: root.cliStatusSummary()
-              color: root.isLive ? Commons.Color.popups.text : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.65)
+              color: root.voicePhase === "error"
+                ? Commons.Color.urgent
+                : (root.isLive ? Commons.Color.popups.text : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.65))
               font.family: root.uiFont
               font.pixelSize: Style.font.caption
             }
@@ -881,18 +1186,22 @@ BarWidget {
         spacing: Style.space(6)
 
         Button {
-          width: root.isLive ? (parent.width - Style.space(12)) / 3 : (root.voicePhase === "ended" || root.voicePhase === "error" ? (parent.width - Style.space(6)) / 2 : parent.width)
+          width: root.isLive
+            ? (parent.width - Style.space(12)) / 3
+            : (root.voicePhase === "ended" || (root.voicePhase === "error" && !root.voiceStopping) ? (parent.width - Style.space(6)) / 2 : parent.width)
           bordered: true
-          selected: !root.isActiveCall
+          selected: !root.isActiveCall && !root.voiceStopping
           active: root.isLive
           foreground: Commons.Color.popups.text
           accent: root.isLive ? Commons.Color.urgent : Commons.Color.accent
-          iconText: root.isActiveCall ? "\u{F04DB}" : "\u{F036C}"
-          text: root.isLive
-            ? strings.t("action.end")
-            : (root.isConnecting
-                ? strings.t("action.cancel")
-                : (root.voicePhase === "ended" ? strings.t("action.resume") : strings.t("action.talk")))
+          iconText: root.isActiveCall || root.voiceStopping ? "\u{F04DB}" : "\u{F036C}"
+          text: root.voiceStopping
+            ? strings.t("action.stopping")
+            : (root.isLive
+                ? strings.t("action.end")
+                : (root.isConnecting
+                    ? strings.t("action.cancel")
+                    : (root.voicePhase === "ended" ? strings.t("action.resume") : strings.t("action.talk"))))
           onClicked: root.toggleVoice()
         }
 
@@ -921,7 +1230,7 @@ BarWidget {
         }
 
         Button {
-          visible: root.voicePhase === "ended" || root.voicePhase === "error"
+          visible: root.voicePhase === "ended" || (root.voicePhase === "error" && !root.voiceStopping)
           width: (parent.width - Style.space(6)) / 2
           bordered: true
           foreground: Commons.Color.popups.text
@@ -937,7 +1246,7 @@ BarWidget {
         width: parent.width
         implicitHeight: cuCol.implicitHeight + Style.space(18)
         radius: Style.cornerRadius
-        color: root.localGate
+        color: root.localGate && !root.hasRegistrationWarning
           ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.12)
           : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.04)
         borderSpec: Border.flat(
@@ -972,7 +1281,7 @@ BarWidget {
                 width: parent.width
                 elide: Text.ElideRight
                 text: root.hasRegistrationWarning
-                  ? (root.localGate ? strings.t("cu.titleOn") : strings.t("cu.titleGateOffWarn"))
+                  ? (root.localGate ? strings.t("cu.titleGateOnWarn") : strings.t("cu.titleGateOffWarn"))
                   : (root.localGate ? strings.t("cu.titleOn") : strings.t("cu.titleOff"))
                 color: root.hasRegistrationWarning
                   ? Commons.Color.urgent
@@ -1004,14 +1313,16 @@ BarWidget {
               foreground: Commons.Color.popups.text
               accent: root.localGate ? Commons.Color.accent : Commons.Color.urgent
               iconText: "\u{F140B}"
-              text: root.localGate ? strings.t("cu.btnOn") : strings.t("cu.btnOff")
+              text: cuProcess.running
+                ? strings.t("action.working")
+                : (root.localGate ? strings.t("cu.btnOn") : strings.t("cu.btnOff"))
               tooltipText: strings.t("cu.tooltip")
               onClicked: root.toggleComputerUse()
             }
           }
 
           Text {
-            visible: root.localGate
+            visible: root.localGate && !root.hasRegistrationWarning
             textFormat: Text.PlainText
             width: parent.width
             wrapMode: Text.Wrap
@@ -1033,7 +1344,7 @@ BarWidget {
           }
 
           Text {
-            visible: root.cuError !== "" || (root.mcpState === "unknown" && root.mcpError !== "")
+            visible: root.cuError !== "" || ((root.mcpState === "unknown" || root.mcpState === "unavailable") && root.mcpError !== "")
             textFormat: Text.PlainText
             width: parent.width
             wrapMode: Text.Wrap
@@ -1159,8 +1470,12 @@ BarWidget {
                 ? strings.t("remote.descOn")
                 : (root.remoteState === "unknown"
                     ? strings.t("remote.descUnknown")
-                    : strings.t("remote.descOff"))
-              color: root.remoteState === "unknown"
+                    : (root.remoteState === "unavailable"
+                        ? strings.t("remote.descUnavailable")
+                        : (root.remoteState === "unchecked"
+                            ? strings.t("remote.descUnchecked")
+                            : strings.t("remote.descOff"))))
+              color: root.remoteState === "unknown" || root.remoteState === "unavailable"
                 ? Commons.Color.urgent
                 : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.58)
               font.family: root.uiFont
@@ -1177,9 +1492,11 @@ BarWidget {
             foreground: Commons.Color.popups.text
             accent: Commons.Color.accent
             iconText: "\u{F011C}"
-            text: root.remoteState === "running"
-              ? strings.t("remote.btnOn")
-              : strings.t("remote.btnOff")
+            text: remoteProcess.running
+              ? strings.t("action.working")
+              : (root.remoteState === "running"
+                  ? strings.t("remote.btnOn")
+                  : (root.remoteState === "unknown" ? strings.t("remote.btnRetry") : strings.t("remote.btnOff")))
             tooltipText: strings.t("tooltip.remote")
             onClicked: root.toggleRemote()
           }

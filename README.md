@@ -48,11 +48,11 @@ Most desktop voice plugins bolt local Whisper + Piper pipelines onto a prompt wr
   - **Full PC** (`--dangerously-skip-permissions`) — Full hands-free computer-use mode for steering terminal workflows, Hyprland windows, apps, and files without stopping for every prompt.
   - **Plan** (`--mode plan`) — Read-only research, architecture, and code review mode.
 - **Unified Antigravity Surface Deck** — Jump cleanly across every Antigravity surface from one popup:
-  - **Attach CLI** — Pop open a floating Omarchy TUI attached to the running live `tmux` session (or continue your latest CLI conversation).
+  - **View CLI** *(or click the `VOICE + CLI` monitor row)* — Pop open a floating Omarchy TUI attached to the running live `tmux` session (or continue your latest CLI conversation).
   - **New CLI** — Launch a fresh Antigravity CLI terminal in your configured workspace.
-  - **Launch / Focus App** — Detects open Antigravity Desktop App windows in Hyprland (showing count) and focuses them immediately, or launches `/usr/bin/antigravity`.
-  - **Remote Control** — Toggle `agy remote-control` on or off to steer this machine from web or mobile.
-- **Native Omarchy 4.6+ Engineering** — Uses `PluginBarApi`, Qt 6.12-qualified `qs.Commons as Commons`, `Text.PlainText` everywhere, `Style.duration()` motion, zero background timers while idle, and live horizontal/vertical/transparent bar support.
+  - **Launch / Focus App** — Detects open Antigravity Desktop App windows in Hyprland (showing count) and focuses them immediately, or launches `antigravity` from `PATH` (with `gtk-launch` fallback).
+  - **Remote Control** — Toggle `agy remote-control` on or off (with verified status checks and error reporting) to steer this machine from web or mobile.
+- **Native Omarchy 4.6+ Engineering** — Extends `BarWidget` using the `bar` facade, Qt 6.12-qualified `qs.Commons as Commons`, `Text.PlainText` everywhere, `Style.duration()` motion, zero background timers while idle with popup closed, and live horizontal/vertical/transparent bar support.
 - **Hyprland Keybinding IPC** — Drive every action from any shortcut via `omarchy-shell` IPC.
 
 ---
@@ -88,7 +88,8 @@ omarchy-shell shell rescanPlugins
 - **[Google Antigravity CLI](https://antigravity.google/)** (`agy`, signed in with Voice Mode enabled)
 - `tmux` (holds the persistent live voice session so you can attach/detach freely)
 - `jq` (JSON status parsing)
-- **Optional:** Antigravity Desktop App (`antigravity`) and `hyprctl` (Hyprland) for smart GUI window focusing and desktop state inspection
+- `python3` (for the built-in zero-dependency `scripts/desktop-mcp.py` stdio MCP server)
+- **Optional:** Antigravity Desktop App (`antigravity`), `hyprctl` (Hyprland), `grim` (screenshots), `wtype` (typing), and `wl-clipboard` (`wl-copy`/`wl-paste`) for full desktop computer use
 
 ---
 
@@ -146,19 +147,19 @@ Contributions for additional locales are welcome!
 
 ## Security & Privacy
 
-- **Zero background network calls or telemetry** — the plugin only talks to your local `agy` CLI, `tmux`, and `hyprctl`, with bounded timeouts on every external command and QML process watchdogs so stalled tools cannot lock the UI.
-- **No elevated privileges required** — runs strictly as your user inside `omarchy-shell`, storing local state in an owner-only `$XDG_RUNTIME_DIR/antigravity-live` folder (rejecting symlinks and using atomic writes).
+- **Zero background network calls or telemetry** — the plugin only invokes local tools (`agy`, `tmux`, `hyprctl`, `python3`, plus optional `grim`, `wtype`, `wl-copy`/`wl-paste`, `omarchy-launch-tui`/`xdg-terminal-exec`, and `antigravity`/`gtk-launch`), with bounded timeouts on every external command and QML process watchdogs so stalled tools cannot lock the UI.
+- **No elevated privileges required** — runs strictly as your user inside `omarchy-shell`, storing local state in an owner-only `0700` `$XDG_RUNTIME_DIR/antigravity-live` directory (falling back to `$HOME/.cache/antigravity-live` if `XDG_RUNTIME_DIR` is unset), validating directory ownership/non-symlink status, and writing state files atomically via `mktemp` + `mv -Tf`.
 - **Prompt local revocation & separate MCP registration reporting:**
-  - Defaults to `auto` mode. When disabling **Optimal Computer Use** (or downgrading from `Full PC` to `Auto`/`Plan`), the local desktop-access gate (`$XDG_RUNTIME_DIR/antigravity-live/computer-use`) is switched to `off` **immediately** before running bounded `agy mcp disable` and `agy mcp list` checks.
+  - Defaults to `auto` mode. When disabling **Optimal Computer Use** (or downgrading from `Full PC` to `Auto`/`Plan`), the local desktop-access gate (`computer-use`) is switched to `off` **immediately** before running bounded `agy mcp disable` and `agy mcp list` checks.
   - Local gate state (`Gate: ON / OFF`) and external `agy mcp` registration state (`enabled | revoked | unknown | unavailable`) are tracked and displayed **separately**. If `agy mcp` stalls, fails, or returns unrecognized output, the local gate remains `OFF`, the unverified registration state is reported in urgent color, and the widget remains unblocked for retry.
 - **Effect of disabling on already-running sessions:**
-  - **Desktop MCP tools (`scripts/desktop-mcp.py`):** Because the local gate switches to `off` immediately, **sessions running the updated `scripts/desktop-mcp.py` helper** reject any **new desktop tool request that has not yet started** right away. Already-in-flight tool calls and sessions started with an older helper binary are not interrupted mid-call; restart existing sessions for full isolation.
+  - **Desktop MCP tools (`scripts/desktop-mcp.py`):** Because the local gate switches to `off` immediately and `desktop-mcp.py` checks it via `O_NOFOLLOW | O_NONBLOCK` on every `tools/call`, **sessions running the updated `scripts/desktop-mcp.py` helper** reject any **new desktop tool request that has not yet started** right away. Already-in-flight tool calls and sessions started with an older helper binary are not interrupted mid-call; restart existing sessions for full isolation.
   - **CLI process flags (`--dangerously-skip-permissions` / `--model`):** Process-level CLI flags persist for the lifetime of an already-started `agy` process; the panel notifies you to end and restart any active live call to drop CLI auto-approve flags.
 - **Microphone capture lifecycle & visibility:**
-  - While a live voice call is active, the bar icon remains visibly highlighted in urgent color with a live elapsed timer (`MM:SS`, or muted glyph when muted), and the popup explicitly displays active microphone status.
-  - **Desktop lock (`bar.sessionLocked`):** Locking the desktop automatically ends live voice capture (`F7` + verified cleanup of unattached background sessions), blocks new voice starts while locked, and displays a notice on unlock.
-  - **Widget disabled or unloaded (`Component.onDestruction`):** When the last mounted instance of the widget is disabled, removed from the bar, or unloaded, live voice capture is automatically ended (`F7` + unattached `tmux` session cleanup) so no hidden background microphone session survives without a visible bar indicator.
-- **Shell-free app launching & safe QML rendering** — `scripts/desktop-mcp.py` launches executables directly (`shell=False`, `shlex.split` + `PATH` resolution, strict address/monitor validation), `scripts/antigravity-live.sh` passes argument arrays directly to `tmux` / `omarchy-launch-tui` (no `bash -lc` interpolation), and all QML text uses `Text.PlainText` with tooltip sanitization.
+  - While a live voice call is active, the bar icon remains visibly highlighted (`urgent` color while unmuted, `accent` dimmed when muted) with an elapsed `MM:SS` timer on horizontal bars (and mic/muted glyph on vertical bars), and the popup explicitly displays active microphone status.
+  - **Session-based safety cleanup (lock, unload, and startup cancel/timeout):** Desktop lock (`bar.sessionLocked`), unloading/disabling the last widget instance (`Component.onDestruction`), and startup cancellation or timeout all run serialized cleanup against the **actual managed `tmux` session** (`=omarchy-gemini-live`)—never gated on cached UI phase. For safety-triggered cleanups, if graceful `F7` does not verify an idle non-live/non-connecting state, cleanup escalates to terminating the managed session and verifies termination.
+  - **Lock guards:** All widget clicks and `IpcHandler` methods refuse to start or toggle microphone/desktop actions while `bar.sessionLocked` is active.
+- **Direct execution & safe QML rendering** — `scripts/desktop-mcp.py` launches bare executable names on `PATH` directly (`shell=False`, rejecting paths and common shell/privilege wrappers, validating Hyprland addresses and monitor names, and writing screenshots atomically with `0600` permissions); `scripts/antigravity-live.sh` passes argument arrays directly to `tmux` / `omarchy-launch-tui` (no `bash -lc` interpolation); and all QML text uses `Text.PlainText` with tooltip sanitization.
 
 ---
 
