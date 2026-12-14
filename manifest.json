@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.iker1211.antigravity-live",
   "name": "Antigravity Live",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": "Iker (@Iker1211)",
   "license": "MIT",
   "description": "Real-time Gemini Live voice, 1-click Optimal Computer Use (Orchestrator + built-in Hyprland/Wayland MCP), and unified Antigravity CLI/App command deck in the Omarchy bar.",

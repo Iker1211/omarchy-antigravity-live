@@ -148,7 +148,10 @@ Contributions for additional locales are welcome!
 
 - **Zero background network calls or telemetry** — the plugin only talks to your local `agy` CLI, `tmux`, and `hyprctl`.
 - **No elevated privileges required** — runs strictly as your user inside `omarchy-shell`, storing only the selected autonomy mode (`auto` / `full` / `plan`) in an owner-only `$XDG_RUNTIME_DIR/antigravity-live` folder.
-- **Explicit autonomy opt-in** — defaults to `auto` mode. `Full PC` mode (`--dangerously-skip-permissions`) is strictly user-selected and clearly highlighted in urgent theme color.
+- **Explicit autonomy opt-in & verified revocation** — defaults to `auto` mode. Enabling or disabling **Optimal Computer Use** verifies `agy mcp enable` / `agy mcp disable` against `agy mcp list` before updating UI state, and surfaces any failure directly inside the panel rather than reporting success.
+- **Effect of disabling on already-running sessions:**
+  - **Desktop MCP tools (`scripts/desktop-mcp.py`):** Revoked **immediately** across all sessions—including already-running CLI, App, and IDE sessions—via both `agy mcp disable` and a per-call runtime kill-switch in `desktop-mcp.py`.
+  - **CLI process flags (`--dangerously-skip-permissions` / `--model`):** Process-level CLI flags persist for the lifetime of an already-started `agy` process; the panel explicitly notifies you to end and restart any active live call to drop CLI auto-approve flags.
 - **Safe QML rendering** — all dynamic text uses `Text.PlainText` and tooltip sanitization.
 
 ---

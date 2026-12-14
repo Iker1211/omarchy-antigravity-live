@@ -14,12 +14,23 @@ import sys
 import time
 
 SERVER_NAME = "antigravity-live-desktop"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.2.1"
 STATE_DIR = os.path.join(
     os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache"),
     "antigravity-live",
 )
 os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+CU_STATE_FILE = os.path.join(STATE_DIR, "computer-use")
+
+
+def is_desktop_access_enabled():
+    """Per-call runtime kill-switch: immediately blocks tool execution in already-running
+    sessions the moment Computer Use is turned off."""
+    try:
+        with open(CU_STATE_FILE, "r", encoding="utf-8") as fh:
+            return fh.read().strip() == "on"
+    except OSError:
+        return False
 
 
 def run_cmd(argv, timeout=8, input_bytes=None):
@@ -384,6 +395,18 @@ def handle_request(req):
     if method == "tools/call":
         name = params.get("name", "")
         arguments = params.get("arguments") or {}
+        if not is_desktop_access_enabled():
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "isError": True,
+                    "content": [{
+                        "type": "text",
+                        "text": "Desktop access is disabled in Antigravity Live. Re-enable Optimal Computer Use in the Omarchy panel to run desktop tools.",
+                    }],
+                },
+            }
         fn = TOOL_MAP.get(name)
         if not fn:
             return {

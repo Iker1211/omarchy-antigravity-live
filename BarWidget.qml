@@ -23,6 +23,8 @@ BarWidget {
   property string autonomyMode: String(root.setting("autonomyMode", "auto"))
   property bool computerUse: false
   property bool mcpReady: false
+  property string cuError: ""
+  property string cuNotice: ""
   property string optimalModel: "Orchestrator (Neon)"
   property string cuStack: "Hyprland MCP · grim · wtype · /browser"
   property string remoteState: "unknown" // running | stopped | unavailable | unknown
@@ -132,8 +134,15 @@ BarWidget {
 
   function selectMode(mode) {
     const next = (mode === "full" || mode === "plan") ? mode : "auto"
+    if (cuProcess.running) return
+    cuError = ""
+    cuNotice = ""
+    if (next !== "full" && (computerUse || mcpReady)) {
+      cuProcess.command = ["bash", scriptPath, "set-mode", next]
+      cuProcess.running = true
+      return
+    }
     autonomyMode = next
-    if (next !== "full") computerUse = false
     lastLayer = "VOICE+CLI"
     lastAction = strings.t("event.modeChanged").arg(modeBadgeLabel())
     runDetached(["set-mode", next])
@@ -141,6 +150,8 @@ BarWidget {
 
   function toggleComputerUse() {
     if (cuProcess.running) return
+    cuError = ""
+    cuNotice = ""
     cuProcess.command = ["bash", scriptPath, "set-computer-use", "toggle"]
     cuProcess.running = true
   }
@@ -272,12 +283,29 @@ BarWidget {
       onStreamFinished: {
         const res = root.parseLastJson(text)
         if (res && res.ok) {
+          root.cuError = ""
           root.computerUse = !!res.computerUse
           root.mcpReady = !!res.mcpReady
           if (res.mode === "full" || res.mode === "auto" || res.mode === "plan") root.autonomyMode = res.mode
           if (res.optimalModel) root.optimalModel = String(res.optimalModel).slice(0, 40)
           if (res.cuStack) root.cuStack = String(res.cuStack).slice(0, 64)
-          root.pollStatus(false)
+          if (res.runningSession) {
+            root.cuNotice = root.computerUse
+              ? strings.t("cu.noticeEnabledRunning")
+              : strings.t("cu.noticeDisabledRunning")
+          } else {
+            root.cuNotice = ""
+          }
+          root.pollStatus(true)
+        } else {
+          if (res && res.computerUse !== undefined) root.computerUse = !!res.computerUse
+          if (res && res.mcpReady !== undefined) root.mcpReady = !!res.mcpReady
+          if (res && (res.mode === "full" || res.mode === "auto" || res.mode === "plan")) root.autonomyMode = res.mode
+          root.cuNotice = ""
+          root.cuError = (res && res.error)
+            ? root.plainText(res.error)
+            : strings.t("cu.errorToggle")
+          root.pollStatus(true)
         }
       }
     }
@@ -698,9 +726,11 @@ BarWidget {
           ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.12)
           : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.04)
         borderSpec: Border.flat(
-          root.computerUse
-            ? Commons.Color.accent
-            : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.16),
+          root.cuError !== ""
+            ? Commons.Color.urgent
+            : (root.computerUse
+                ? Commons.Color.accent
+                : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.16)),
           1
         )
 
@@ -768,6 +798,28 @@ BarWidget {
             wrapMode: Text.Wrap
             text: strings.t("cu.stackLine").arg(root.cuStack)
             color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.78)
+            font.family: root.uiFont
+            font.pixelSize: Style.font.caption
+          }
+
+          Text {
+            visible: root.cuNotice !== ""
+            textFormat: Text.PlainText
+            width: parent.width
+            wrapMode: Text.Wrap
+            text: root.cuNotice
+            color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.72)
+            font.family: root.uiFont
+            font.pixelSize: Style.font.caption
+          }
+
+          Text {
+            visible: root.cuError !== ""
+            textFormat: Text.PlainText
+            width: parent.width
+            wrapMode: Text.Wrap
+            text: root.cuError
+            color: Commons.Color.urgent
             font.family: root.uiFont
             font.pixelSize: Style.font.caption
           }

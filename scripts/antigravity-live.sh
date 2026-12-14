@@ -72,13 +72,78 @@ is_computer_use_on() {
   [[ -f "$CU_FILE" && "$(cat "$CU_FILE" 2>/dev/null || true)" == "on" ]]
 }
 
+mcp_is_configured() {
+  if ! command -v agy >/dev/null 2>&1; then
+    return 1
+  fi
+  local out
+  out=$(agy mcp list 2>/dev/null || true)
+  grep -Eq "(^|[[:space:]])${MCP_NAME}([[:space:]]|$)" <<<"$out"
+}
+
 mcp_is_enabled() {
   if ! command -v agy >/dev/null 2>&1; then
     return 1
   fi
   local out
   out=$(agy mcp list 2>/dev/null || true)
-  grep -Eq "$MCP_NAME|cua-driver" <<<"$out" && ! grep -Eqi "${MCP_NAME}.*disabled" <<<"$out"
+  local line
+  line=$(grep -E "(^|[[:space:]])${MCP_NAME}([[:space:]]|$)" <<<"$out" | head -n 1 || true)
+  [[ -n "$line" ]] && grep -Eqi "[[:space:]]enabled([[:space:]]|$)" <<<"$line"
+}
+
+live_session_running() {
+  command -v tmux >/dev/null 2>&1 && tmux has-session -t "$SESSION" 2>/dev/null
+}
+
+disable_computer_use_verified() {
+  local target_mode="${1:-auto}"
+  local err=""
+  if command -v agy >/dev/null 2>&1 && mcp_is_configured; then
+    if ! err=$(agy mcp disable "$MCP_NAME" 2>&1); then
+      err=$(tr '\n' ' ' <<<"$err" | sed -e 's/[[:space:]]\+/ /g' -e 's/^ //; s/ $//')
+      jq -cn \
+        --arg e "Could not disable desktop MCP server: ${err:-agy mcp disable failed}" \
+        --arg md "$(current_mode)" \
+        --arg model "$OPTIMAL_MODEL_LABEL" \
+        --arg stack "$(desktop_stack_summary)" \
+        '{ok:false,computerUse:true,mode:$md,mcpReady:true,optimalModel:$model,cuStack:$stack,error:$e}'
+      return 1
+    fi
+    if mcp_is_enabled; then
+      jq -cn \
+        --arg e "Desktop MCP server is still enabled after disable attempt" \
+        --arg md "$(current_mode)" \
+        --arg model "$OPTIMAL_MODEL_LABEL" \
+        --arg stack "$(desktop_stack_summary)" \
+        '{ok:false,computerUse:true,mode:$md,mcpReady:true,optimalModel:$model,cuStack:$stack,error:$e}'
+      return 1
+    fi
+  elif ! command -v agy >/dev/null 2>&1 && is_computer_use_on; then
+    jq -cn \
+      --arg e "Cannot verify desktop MCP revocation because agy CLI is not available" \
+      --arg md "$(current_mode)" \
+      --arg model "$OPTIMAL_MODEL_LABEL" \
+      --arg stack "$(desktop_stack_summary)" \
+      '{ok:false,computerUse:true,mode:$md,mcpReady:false,optimalModel:$model,cuStack:$stack,error:$e}'
+    return 1
+  fi
+
+  printf 'off\n' > "$CU_FILE"
+  printf '%s\n' "$target_mode" > "$MODE_FILE"
+  record_event "COMPUTER-USE" "Desktop MCP revoked (mode: $target_mode)"
+
+  local running=false
+  live_session_running && running=true
+  jq -cn \
+    --argjson cu false \
+    --argjson mcp false \
+    --argjson running "$running" \
+    --arg md "$target_mode" \
+    --arg model "$OPTIMAL_MODEL_LABEL" \
+    --arg stack "$(desktop_stack_summary)" \
+    '{ok:true,computerUse:$cu,mode:$md,mcpReady:$mcp,runningSession:$running,optimalModel:$model,cuStack:$stack}'
+  return 0
 }
 
 desktop_stack_summary() {
@@ -353,34 +418,68 @@ case "$cmd" in
       if is_computer_use_on; then want="off"; else want="on"; fi
     fi
     if [[ "$want" == "on" ]]; then
+      if ! command -v agy >/dev/null 2>&1; then
+        jq -cn \
+          --arg e "Antigravity CLI (agy) is not installed" \
+          --arg md "$(current_mode)" \
+          --arg model "$OPTIMAL_MODEL_LABEL" \
+          --arg stack "$(desktop_stack_summary)" \
+          '{ok:false,computerUse:false,mode:$md,mcpReady:false,optimalModel:$model,cuStack:$stack,error:$e}'
+        exit 0
+      fi
+      if [[ ! -x "$MCP_SCRIPT" ]]; then
+        jq -cn \
+          --arg e "Built-in desktop MCP script is missing or not executable" \
+          --arg md "$(current_mode)" \
+          --arg model "$OPTIMAL_MODEL_LABEL" \
+          --arg stack "$(desktop_stack_summary)" \
+          '{ok:false,computerUse:false,mode:$md,mcpReady:false,optimalModel:$model,cuStack:$stack,error:$e}'
+        exit 0
+      fi
+      err=""
+      if ! err=$(agy mcp add "$MCP_NAME" python3 "$MCP_SCRIPT" 2>&1); then
+        err=$(tr '\n' ' ' <<<"$err" | sed -e 's/[[:space:]]\+/ /g' -e 's/^ //; s/ $//')
+        jq -cn \
+          --arg e "Could not register desktop MCP server: ${err:-agy mcp add failed}" \
+          --arg md "$(current_mode)" \
+          --arg model "$OPTIMAL_MODEL_LABEL" \
+          --arg stack "$(desktop_stack_summary)" \
+          '{ok:false,computerUse:false,mode:$md,mcpReady:false,optimalModel:$model,cuStack:$stack,error:$e}'
+        exit 0
+      fi
+      if ! err=$(agy mcp enable "$MCP_NAME" 2>&1); then
+        err=$(tr '\n' ' ' <<<"$err" | sed -e 's/[[:space:]]\+/ /g' -e 's/^ //; s/ $//')
+        jq -cn \
+          --arg e "Could not enable desktop MCP server: ${err:-agy mcp enable failed}" \
+          --arg md "$(current_mode)" \
+          --arg model "$OPTIMAL_MODEL_LABEL" \
+          --arg stack "$(desktop_stack_summary)" \
+          '{ok:false,computerUse:false,mode:$md,mcpReady:false,optimalModel:$model,cuStack:$stack,error:$e}'
+        exit 0
+      fi
+      if ! mcp_is_enabled; then
+        jq -cn \
+          --arg e "Desktop MCP server did not verify as enabled in agy mcp list" \
+          --arg md "$(current_mode)" \
+          --arg model "$OPTIMAL_MODEL_LABEL" \
+          --arg stack "$(desktop_stack_summary)" \
+          '{ok:false,computerUse:false,mode:$md,mcpReady:false,optimalModel:$model,cuStack:$stack,error:$e}'
+        exit 0
+      fi
       printf 'on\n' > "$CU_FILE"
       printf 'full\n' > "$MODE_FILE"
-      mcp_ok=false
-      if command -v agy >/dev/null 2>&1 && [[ -x "$MCP_SCRIPT" ]]; then
-        agy mcp add "$MCP_NAME" python3 "$MCP_SCRIPT" >/dev/null 2>&1 || true
-        agy mcp enable "$MCP_NAME" >/dev/null 2>&1 || true
-        mcp_is_enabled && mcp_ok=true
-      fi
       record_event "COMPUTER-USE" "Optimal Computer Use activated ($OPTIMAL_MODEL_LABEL)"
+      running=false
+      live_session_running && running=true
       jq -cn \
         --argjson cu true \
-        --argjson mcp "$mcp_ok" \
+        --argjson mcp true \
+        --argjson running "$running" \
         --arg model "$OPTIMAL_MODEL_LABEL" \
         --arg stack "$(desktop_stack_summary)" \
-        '{ok:true,computerUse:$cu,mode:"full",mcpReady:$mcp,optimalModel:$model,cuStack:$stack}'
+        '{ok:true,computerUse:$cu,mode:"full",mcpReady:$mcp,runningSession:$running,optimalModel:$model,cuStack:$stack}'
     else
-      printf 'off\n' > "$CU_FILE"
-      printf 'auto\n' > "$MODE_FILE"
-      if command -v agy >/dev/null 2>&1; then
-        agy mcp disable "$MCP_NAME" >/dev/null 2>&1 || true
-      fi
-      record_event "COMPUTER-USE" "Computer Use disabled (back to Auto)"
-      jq -cn \
-        --argjson cu false \
-        --argjson mcp false \
-        --arg model "$OPTIMAL_MODEL_LABEL" \
-        --arg stack "$(desktop_stack_summary)" \
-        '{ok:true,computerUse:$cu,mode:"auto",mcpReady:$mcp,optimalModel:$model,cuStack:$stack}'
+      disable_computer_use_verified "auto" || true
     fi
     ;;
 
@@ -473,12 +572,13 @@ case "$cmd" in
 
   set-mode)
     mode=$(sanitize_mode "${1:-auto}")
-    printf '%s\n' "$mode" > "$MODE_FILE"
-    if [[ "$mode" != "full" ]]; then
-      printf 'off\n' > "$CU_FILE"
+    if [[ "$mode" != "full" ]] && (is_computer_use_on || mcp_is_enabled); then
+      disable_computer_use_verified "$mode" || true
+      exit 0
     fi
+    printf '%s\n' "$mode" > "$MODE_FILE"
     record_event "VOICE+CLI" "Autonomy set to $mode"
-    jq -cn --arg md "$mode" '{ok:true,mode:$md}'
+    jq -cn --arg md "$mode" --argjson cu "$(is_computer_use_on && echo true || echo false)" '{ok:true,mode:$md,computerUse:$cu}'
     ;;
 
   mute)
